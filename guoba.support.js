@@ -340,7 +340,7 @@ export function supportGuoba() {
         },
         {
           component: "Divider",
-          label: "DD 绘图插件配置",
+          label: "DD 绘图插件配置🍓",
           componentProps: {
             orientation: "left",
             plain: true,

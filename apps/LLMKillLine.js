@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import Config from '../components/Config.js'
 import Render from '../components/Render.js'
+import { selectDisplayModels, stripDefaultFallback, KILLLINE_SETTINGS } from '../components/killLineSelector.js'
 
 /** Artificial Analysis 接口基础地址，用于拉取模型能力与任务成本数据 */
 const API_BASE_URL = 'https://artificialanalysis.ai/api/v2'
@@ -11,8 +12,8 @@ const API_BASE_URL = 'https://artificialanalysis.ai/api/v2'
 const CACHE_TTL = 4 * 60 * 60 * 1000
 /** 目录分页拉取的最大页数，防止接口分页过多导致请求耗时过长 */
 const MAX_PAGES = 20
-/** 图表最多展示的模型数量（含锚点，总数封顶）：左上象限模型优先保留，超出后按家族分组轮转抽样（优先最新、能力更高的模型）剔除 */
-const MAX_DISPLAY_MODELS = 30
+/** 家族筛选的回退阈值：版本斩杀线筛完的模型凑不满一屏（= 基础名额）时，放宽为展示该家族全部模型 */
+const FAMILY_LOOSE_MIN_MODELS = KILLLINE_SETTINGS.MAX_BASE
 /** 默认斩杀锚点模型：锅巴配置的锚点模糊匹配不到时的兜底基准 */
 const DEFAULT_BASELINE = 'DeepSeek V4 Flash 0731 (Reasoning, Max Effort)'
 // Keep the snapshot outside the plugin directory: plugin updates/restarts may recreate config files.
@@ -235,8 +236,8 @@ function getModelFamily(model) {
   return null
 }
 
-/** 解析逗号分隔的家族筛选参数，如 "kimi,glm,gemini"；支持已知家族别名与动态品牌名；无法识别时返回空数组 */
-function parseFamilyKeys(query) {
+/** 解析逗号分隔的家族筛选参数，如 "kimi,glm,gemini"；支持已知家族别名、动态品牌名与数据里存在的厂商键；无法识别时返回空数组 */
+function parseFamilyKeys(query, knownBrands = new Set()) {
   const tokens = String(query || '')
     .split(/[,，]+/)
     .map(token => token.trim().toLowerCase())
@@ -256,7 +257,12 @@ function parseFamilyKeys(query) {
     }
     // 品牌主干匹配：token 是某动态品牌去尾部版本号后的主干（如 hy → hy3/hy4），识别为版本无关的家族筛选
     const stemMatched = BRAND_PATTERNS.find(([name]) => brandStem(name) === token)
-    if (stemMatched && !keys.includes(token)) keys.push(token)
+    if (stemMatched) {
+      if (!keys.includes(token)) keys.push(token)
+      continue
+    }
+    // 数据里真实存在的厂商键（Amazon、Tencent 这类只能靠模型名首词识别的）：同样按家族筛
+    if (knownBrands.has(token) && !keys.includes(token)) keys.push(token)
   }
   return keys
 }
@@ -346,7 +352,6 @@ function normaliseModel(model) {
     id: String(model.id || model.slug || model.name),
     name: String(model.name || model.slug || '未命名模型'),
     slug: String(model.slug || ''),
-    releaseDate: typeof model.release_date === 'string' ? model.release_date : null,
     intelligence: finiteNumber(model.evaluations?.artificial_analysis_intelligence_index),
     costPerTask: finiteNumber(model.artificial_analysis_intelligence_index_cost?.cost_per_task?.total_cost),
   }
@@ -439,70 +444,6 @@ async function getCatalog(apiKey, tier) {
   return catalogPromise
 }
 
-function releaseTime(model) {
-  const timestamp = model.releaseDate ? Date.parse(model.releaseDate) : Number.NaN
-  return Number.isFinite(timestamp) ? timestamp : 0
-}
-
-/**
- * 筛选图表展示的模型（总数不超过 MAX_DISPLAY_MODELS，含锚点）：
- * 1. 左上象限模型（能力 ≥ 锚点、成本 ≤ 锚点，即图上优选区）优先保留；
- * 2. 仍按家族分组轮转抽样（优先最新发布、能力更高的模型），总数封顶 MAX_DISPLAY_MODELS，
- *    左上象限若超出上限，多出的部分按同样规则剔除。
- */
-function chooseDisplayModels(models, baseline) {
-  if (models.length <= MAX_DISPLAY_MODELS) return models
-  // 左上象限判定：与图上 isPreferred 保持一致（排除与锚点完全相同、图上重叠的点）
-  const isTopLeft = model =>
-    model.id !== baseline.id
-    && model.intelligence >= baseline.intelligence
-    && model.costPerTask <= baseline.costPerTask
-    && (model.intelligence > baseline.intelligence || model.costPerTask < baseline.costPerTask)
-
-  const familyQueues = new Map()
-  for (const model of models) {
-    const family = getModelFamily(model)
-    const key = family?.key || '__other__'
-    const queue = familyQueues.get(key) || []
-    queue.push(model)
-    familyQueues.set(key, queue)
-  }
-  for (const queue of familyQueues.values()) {
-    // 左上象限模型排前面优先入选；同类内仍按（最新发布 → 能力更高 → 成本更低）排序
-    queue.sort((a, b) =>
-      Number(isTopLeft(b)) - Number(isTopLeft(a))
-      || releaseTime(b) - releaseTime(a)
-      || b.intelligence - a.intelligence
-      || a.costPerTask - b.costPerTask,
-    )
-  }
-
-  const selected = [baseline]
-  const selectedIds = new Set([baseline.id])
-  const add = model => {
-    if (!model || selectedIds.has(model.id) || selected.length >= MAX_DISPLAY_MODELS) return false
-    selected.push(model)
-    selectedIds.add(model.id)
-    return true
-  }
-  const queues = Array.from(familyQueues.values())
-  for (const queue of queues) add(queue.find(model => !selectedIds.has(model.id)))
-  while (selected.length < MAX_DISPLAY_MODELS) {
-    const candidates = queues
-      .map(queue => queue.find(model => !selectedIds.has(model.id)))
-      .filter(Boolean)
-      // 左上象限仍优先于非左上象限；同类内按（最新发布 → 能力更高）排序
-      .sort((a, b) =>
-        Number(isTopLeft(b)) - Number(isTopLeft(a))
-        || releaseTime(b) - releaseTime(a)
-        || b.intelligence - a.intelligence,
-      )
-    if (!candidates.length) break
-    add(candidates[0])
-  }
-  return selected
-}
-
 function findBaseline(models, query, anchorQuery = '') {
   // 1. 命令参数优先：高级模糊匹配，找不到则返回 null（由调用方提示未找到）
   if (normaliseText(query)) {
@@ -526,7 +467,7 @@ function findBaseline(models, query, anchorQuery = '') {
     .sort((a, b) => a.costPerTask - b.costPerTask || b.intelligence - a.intelligence)[0]
 }
 
-function createChart(originalModels, baseline, source, totalModelCount) {
+function createChart(originalModels, baseline, source, totalModelCount, stats) {
   // 锚点模型始终入图：家族筛选/动态品牌基准时锚点可能不在 models 里，缺它会导致图上没有斩杀线基准圆点
   const models = originalModels.some(model => model.id === baseline.id)
     ? originalModels
@@ -564,6 +505,8 @@ function createChart(originalModels, baseline, source, totalModelCount) {
     const y = yOf(model.intelligence)
     return {
       ...model,
+      // 展示名去掉 "(…, Default Fallback)"：那是 AA 的"未指定思考强度、走厂商默认路由"标注，不是档位
+      name: stripDefaultFallback(model.name),
       x: Math.round(x * 10) / 10,
       y: Math.round(y * 10) / 10,
       color: family?.color || '#8a8f98',
@@ -582,16 +525,19 @@ function createChart(originalModels, baseline, source, totalModelCount) {
   const points = pendingPoints
     .sort((a, b) => Number(b.isBaseline) - Number(a.isBaseline) || Number(b.isPreferred) - Number(a.isPreferred) || a.y - b.y)
     .map(point => {
-      const labelWidth = Math.min(420, Math.max(230, point.name.length * 12.5))
-      const labelHeight = Math.ceil((point.name.length * 12.5) / labelWidth) * 26 + 20
+      const baseWidth = Math.min(420, Math.max(230, point.name.length * 12.5))
       const preferredSide = point.x > plotWidth * 0.67 ? 'left' : 'right'
       const sides = [preferredSide, preferredSide === 'left' ? 'right' : 'left']
       const offsets = point.y < 78
         ? [42, 112, 182, 252, -24, -94, -164, -234, 322]
         : [-24, 42, -94, 112, -164, 182, -234, 252, -304, 322]
       const candidates = offsets.flatMap(top => sides.map(side => {
+        // 标签宽度按该侧剩余空间收窄，避免贴边被裁
+        const room = side === 'left' ? point.x - 26 : plotWidth - point.x - 26
+        const labelWidth = Math.max(150, Math.min(baseWidth, room))
+        const labelHeight = Math.ceil((point.name.length * 12.5) / labelWidth) * 26 + 20
         const left = side === 'left' ? point.x - 20 - labelWidth : point.x + 20
-        return { side, offsetY: top, top: point.y + top, left, right: left + labelWidth, bottom: point.y + top + labelHeight }
+        return { side, offsetY: top, top: point.y + top, left, right: left + labelWidth, bottom: point.y + top + labelHeight, labelWidth }
       }))
       const inBounds = candidate => candidate.left >= -5 && candidate.right <= plotWidth + 5 && candidate.top >= -3 && candidate.bottom <= plotHeight + 3
       const score = candidate => occupiedLabels.reduce((total, label) => total + (intersects(candidate, label) ? 1 : 0), 0)
@@ -601,7 +547,7 @@ function createChart(originalModels, baseline, source, totalModelCount) {
       occupiedLabels.push(placement)
       return {
         ...point,
-        labelWidth: Math.round(labelWidth),
+        labelWidth: Math.round(placement.labelWidth),
         labelX: placement.side === 'left' ? -20 : 20,
         labelY: placement.offsetY,
         labelSide: placement.side,
@@ -621,6 +567,8 @@ function createChart(originalModels, baseline, source, totalModelCount) {
     killedCount: points.filter(point => point.isKilled).length,
     displayedCount: points.length,
     totalModelCount,
+    brandCount: stats.brandCount,
+    extraCount: stats.extraCount,
     syncedAt: new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', hour12: false }).format(new Date(source.syncedAt)),
   }
 }
@@ -648,7 +596,9 @@ export class LLMKillLine extends plugin {
       const allPlottable = catalog.models
         .filter(model => model.intelligence !== null && model.costPerTask !== null && model.costPerTask > 0)
       const requestedBaseline = e.msg.match(/^#LLM模型斩杀线\s*(.+)?$/i)?.[1] || ''
-      const familyKeys = parseFamilyKeys(requestedBaseline)
+      const brandOfModel = model => familyRuleOf(model)?.key || extractBrand(model)
+      const knownBrands = new Set(allPlottable.map(brandOfModel).filter(Boolean))
+      const familyKeys = parseFamilyKeys(requestedBaseline, knownBrands)
 
       let models
       let baseline
@@ -662,8 +612,8 @@ export class LLMKillLine extends plugin {
         }
         // 先按版本斩杀线筛选（动态品牌无斩杀线概念，视为全部）
         const aboveLineModels = allPlottable.filter(model => familyKeys.some(key => matchFamilyKey(model, key)))
-        if (aboveLineModels.length < MAX_DISPLAY_MODELS) {
-          // 满足斩杀线的模型不足 30 个时，取消版本斩杀线限制，展示该家族全部模型
+        if (aboveLineModels.length < FAMILY_LOOSE_MIN_MODELS) {
+          // 满足斩杀线的模型少于阈值时，取消版本斩杀线限制，展示该家族全部模型
           models = allPlottable.filter(model => familyKeys.some(key => matchFamilyKeyLoose(model, key)))
         } else {
           models = aboveLineModels
@@ -674,13 +624,9 @@ export class LLMKillLine extends plugin {
           return true
         }
       } else {
-        // 默认模式：参数作为基准模型名，展示全量满足斩杀线的模型
-        models = allPlottable.filter(model => getModelFamily(model))
+        // 默认模式：参数作为基准模型名，全部可绘图模型参与选点（不再限定在 7 个白名单家族内）
+        models = allPlottable
         baseline = findBaseline(models, requestedBaseline, defaultAnchor)
-        if (!baseline && normaliseText(requestedBaseline)) {
-          // 兜底：基准不在已知家族池时，允许把任意模型（含动态品牌，如 qwen3、Hy4）作为斩杀线锚点
-          baseline = fuzzyFindModel(allPlottable, requestedBaseline)
-        }
         if (!baseline) {
           await e.reply(requestedBaseline
             ? `在当前筛选的模型中未找到「${requestedBaseline}」。`
@@ -691,18 +637,25 @@ export class LLMKillLine extends plugin {
           await e.reply('当前可用于绘图的模型数据不足。')
           return true
         }
-        // 左下方筛选说明：根据数据自动计算实际存在的厂家映射名
-        filterText = buildFilterText(allPlottable)
       }
 
       if (result.warning) await e.reply(result.warning)
-      const displayModels = chooseDisplayModels(models, baseline)
-      const chart = createChart(displayModels, baseline, catalog, models.length)
+      // 厂商归属按品牌认（familyRuleOf 不校验版本斩杀线），否则老版本模型会被拆成另一个厂商
+      const brandOf = brandOfModel
+      // 家族筛选视图：不套厂商保底（否则筛 kimi 会混进别家），也不剔除厂商内被支配型号
+      const { models: displayModels, stats } = selectDisplayModels({
+        models, baseline, brandOf, familyMode: familyKeys.length > 0,
+      })
+      // 左下角文案只列真的进了图的厂商，避免「文案里有、图上没有」
+      if (!familyKeys.length) filterText = buildFilterText(displayModels)
+      const chart = createChart(displayModels, baseline, catalog,
+        models.some(model => model.id === baseline.id) ? models.length : models.length + 1,
+        stats)
       return await Render.render('llmKillLine/index', {
         ...chart,
         sourceTier: String(catalog.tier).toUpperCase(),
         filterText,
-        baselineName: baseline.name,
+        baselineName: stripDefaultFallback(baseline.name),
         baselineCost: formatMoney(baseline.costPerTask),
         baselineScore: baseline.intelligence.toFixed(1),
       }, { e, scale: 1 })
