@@ -139,7 +139,7 @@ export class ImageTools extends plugin {
             }
         }
         // 检查参数合法性
-        if (cmd !== '文字转图' && e.img?.length === 0) {
+        if (cmd !== '文字转图' && !e.img?.length) {
             if (!(await getMediaFrom_awaitContext(e, this, 1, `${e.msg.substring(0, 10)}`)))
                 return true;
         }

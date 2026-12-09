@@ -14,6 +14,8 @@ function ratioParam(text) {
         "--1:1": { ratio: "1:1" },
         "--4:3": { ratio: "4:3" },
         "--3:4": { ratio: "3:4" },
+        "--4:5": { ratio: "4:5" },
+        "--5:4": { ratio: "5:4" },
         "--16:9": { ratio: "16:9" },
         "--9:16": { ratio: "9:16" },
         "--3:2": { ratio: "3:2" },
@@ -23,6 +25,8 @@ function ratioParam(text) {
         "--1：1": { ratio: "1:1" },
         "--4：3": { ratio: "4:3" },
         "--3：4": { ratio: "3:4" },
+        "--4：5": { ratio: "4:5" },
+        "--5：4": { ratio: "5:4" },
         "--16：9": { ratio: "16:9" },
         "--9：16": { ratio: "9:16" },
         "--3：2": { ratio: "3:2" },
@@ -34,7 +38,9 @@ function ratioParam(text) {
 
     Object.entries(scale).forEach(([size, dimensions]) => {
         if (text.includes(size)) {
-            parameters = { ...dimensions };
+            // ratioExplicit 用于区分“用户显式写了比例”与“默认值 1:1”，
+            // Gemini 格式只在显式指定时才下发 imageConfig.aspectRatio
+            parameters = { ...dimensions, ratioExplicit: true };
             text = text.replace(new RegExp(size, 'g'), '');
         }
     });
@@ -47,15 +53,17 @@ function scaleParam(text, e) {
     const result = /(\d{2,7})[\*×](\d{2,7})/.exec(text);
     if (result) {
         let [width, height] = [Number(result[1]), Number(result[2])];
-        // dd_parse_Oai 不同于 sd 不需要限制 64 的倍数
+        // dd_parse_Oai 的尺寸不要求 64 倍数；但超面积时统一按 64 对齐，兼容多数接口的下采样要求
         // let [width, height] = [Math.floor(Number(result[1]) / 64) * 64, Math.floor(Number(result[2]) / 64) * 64];
 
         // 限制最大画图分辨率4k // 暂时不做主人限制
         const maxArea = e?.dd_parse_Oai?.maxArea ?? 1048576;
 
-        while (width * height > maxArea && (width > 64 || height > 64)) {
-            width -= width > 64 ? 64 : 0;
-            height -= height > 64 ? 64 : 0;
+        // 等比缩放到位：按 64 递减会改变长宽比（1920*1080 会变成 1472*632），小图还会收敛不掉
+        if (width * height > maxArea) {
+            const scale = Math.sqrt(maxArea / (width * height));
+            width = Math.max(64, Math.floor((width * scale) / 64) * 64);
+            height = Math.max(64, Math.floor((height * scale) / 64) * 64);
         }
 
         parameters = { height, width };
@@ -326,15 +334,20 @@ export async function handleParam(e, text) {
     // 自动提示词处理
     result = isGeneratePrompt(text, e)
     text = result.text
-    // 生成图片数量
-    result = picNumParam(text, e)
-    parameters = Object.assign(parameters, result.parameters)
-    text = result.text
+    // 生成图片数量（Gemini 格式不解析，张数交给上游）
+    if (!e?.dd_parse_Oai?.skipPicNum) {
+        result = picNumParam(text, e)
+        parameters = Object.assign(parameters, result.parameters)
+        text = result.text
+    }
     // 高级传参
     result = advancedParam(text)
     model = result.model
     parameters = Object.assign(parameters, result.parameters)
     text = result.text
+
+    // Gemini 不认张数：--n 这类高级传参也一并丢掉，避免额度按张数扣
+    if (e?.dd_parse_Oai?.skipPicNum) delete parameters.n
 
     // 正负词条处理
     try {

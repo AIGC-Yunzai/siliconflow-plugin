@@ -14,6 +14,7 @@
   - [2025年9月5日 更新说明](#2025年9月5日-更新说明)
   - [OpenRouter.ai 配置教程](#openrouterai-配置教程-1)
 - [多模态模型的更多的提示词](#多模态模型的更多的提示词)
+- [DD 绘图接入 Gemini 格式](#dd-绘图接入-gemini-格式)
     - [🎨 让AI绘画成为日常，让创意永不枯竭！✨](#-让ai绘画成为日常让创意永不枯竭)
 
 # SF插件 两种 API 接口简介
@@ -161,6 +162,58 @@
 # 多模态模型的更多的提示词
 
 - 参考[这篇文章](https://bytedance.larkoffice.com/docx/L4vCdah1DoDg7axVdYGcoplSn9f)
+
+# DD 绘图接入 Gemini 格式
+
+- 适用：`#dd` / `#d[接口]` / `#d[自定义命令]` 这套绘图指令，走 `POST {站点根}/v1beta/models/{模型}:generateContent`
+- 与 `#g` 的区别：`#g` 是对话接口，这里只取图片；`#dd` 支持预设、CD/次数限制、多接口切换
+
+## 锅巴配置
+
+[锅巴插件](https://github.com/guoba-yunzai/guoba-plugin)-sf插件配置-`DD 绘图插件配置`-`DD接口列表` 新增一项：
+
+| 字段 | 填法 |
+| --- | --- |
+| 接口 | `Gemini格式绘画API` |
+| API地址 | 填站点根，例如 `https://new3.588686.xyz` 或 `https://generativelanguage.googleapis.com`；**留空 = Google 官方**。带 `/v1beta` 结尾、或直接粘贴完整 `...:generateContent?key=` 地址都能识别 |
+| 接口Key | 中转站的 key（`sk-` 开头那种也行）；多个用英文逗号分隔，随机取一个 |
+| 绘画模型 | `gemini-2.5-flash-image` / `gemini-nano-banana-3` 等，填模型 id，不要带 `models/` 前缀 |
+| 支持图生图 | 需要引用图片改图时打开 |
+| 额外参数 | JSON，会合并进 `generationConfig`，例如 `{"temperature":0.7}`、`{"imageConfig":{"aspectRatio":"16:9"}}` |
+| 忽略安全拦截 | 打开后请求带 `BLOCK_NONE`；部分中转不认识该字段会直接报错，默认关闭 |
+
+> Key 会同时放在 `?key=` 查询串和 `x-goog-api-key` 请求头里，官方与各类中转都能用。
+
+## 出图比例
+
+Gemini 只认比例，不认像素：
+
+- 用 `--16:9` 这种语法指定比例，可用：`1:1 2:3 3:2 3:4 4:3 4:5 5:4 9:16 16:9 21:9`
+- 写 `2048*2048` 这类像素不会下发，只会折算成最接近的比例（`2048*1152` → `16:9`）
+- 不写就不下发 `imageConfig`，由模型自己决定
+- 写 `5张` 不会额外扣额度（一次请求算一次），但这句话会**原样带给模型**，它可能真的给你画 5 张；想要几张就直接在提示词里说清楚
+- 图生图只接受 PNG / JPEG / WEBP，GIF、BMP 会被上游拒绝（插件会直接提示，不会白发一次请求）
+
+## 提示词里的高级参数
+
+`--键 值` 会并入 `generationConfig`（支持点号写嵌套字段），已被 DD 消费的参数（`宽高/张数/upimgs/ntags`）不会转发：
+
+```
+#dd 一只猫 --topP 0.5 --temperature 1.2
+#dd 一只猫 --imageConfig.aspectRatio 21:9
+```
+
+同一份配置里，锅巴的「额外参数」优先级最高，可以覆盖上面的自动值。
+
+## 模型只返回文字 / 被拦截时
+
+- 只返回文字 → 直接把文字当失败原因回给用户（截断 200 字），不会静默失败
+- `finishReason` 为 `SAFETY` / `IMAGE_SAFETY` / `PROHIBITED_CONTENT` / `RECITATION` 等 → 回对应的中文提示
+- 想放宽限制：打开「忽略安全拦截」，或换一个不拦的中转
+
+## 相关的 `#s` / `#g` 行为
+
+`#s` / `#g` 的接口开启 **仅绘画模式**（`paintModel`）后，如果模型没有按 `inlineData` 返回图片、而是把图片以 markdown 链接塞在文字里（例如 `![generated_image_1](https://.../gg-dl?u=...)`），插件会把链接提取出来直接发给 QQ，而不是把 markdown 原文吐出来。一张都没提取到时会退回发送原文，至少还能点链接。
 
 ---
 

@@ -41,8 +41,8 @@ webUI:
   tls:
     enable: false # 是否启用 HTTPS
     port: 8443 # HTTPS 端口（与 HTTP 端口不同）
-    cert: "" # SSL 证书文件路径（绝对路径，留空则使用自动生成）
-    key: "" # SSL 私钥文件路径（绝对路径，留空则使用自动生成）
+    cert: "" # SSL 证书文件路径（绝对路径；留空且 autoGenerate 为 true 时自动生成）
+    key: "" # SSL 私钥文件路径（绝对路径；留空且 autoGenerate 为 true 时自动生成）
     autoGenerate: false # 是否自动生成自签名证书（无域名时使用，证书保存到 data/sf-plugin/certs/）
   # 安全配置
   security:

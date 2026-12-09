@@ -98,7 +98,7 @@ export function supportGuoba() {
         {
           field: "free_mode",
           label: "SF大图模式",
-          bottomHelpMessage: "开启后可以绘制更大的图片和更多的步数；注意额度消耗；指令：2048*2048 或 步数30",
+          bottomHelpMessage: "开启后可以绘制更大的图片和更多的步数；注意额度消耗；指令：2048*1536 或 步数30",
           component: "Switch",
         },
         {
@@ -364,6 +364,7 @@ export function supportGuoba() {
                     { label: "魔搭modelscope", value: "modelscope" },
                     { label: "Nebius", value: "nebius" },
                     { label: "OpenAI格式绘画API", value: "openai" },
+                    { label: "Gemini格式绘画API", value: "gemini" },
                   ],
                 },
               },
@@ -371,7 +372,7 @@ export function supportGuoba() {
                 field: "baseUrl",
                 label: "API地址",
                 component: "Input",
-                bottomHelpMessage: "仅当接口为 OpenAI格式绘画API接口 时填写，以 /images/generations 格式接入，此接口对比#s接口可以使用 2160*3840 或 5张 的语法强制控制宽高；通常是以 /v1 结尾",
+                bottomHelpMessage: "OpenAI格式填以 /v1 结尾的地址（如 https://api.openai.com/v1），留空则为 OpenAI 官方；Gemini格式填站点根地址（如 https://generativelanguage.googleapis.com 或你的中转站根域名），留空则为 Google 官方；此接口对比#s接口可以使用 2160*3840 或 5张 的语法强制控制宽高（Gemini 格式只认比例、不认张数，像素仅用于折算比例）",
                 componentProps: {
                   placeholder: 'https://api.openai.com/v1',
                 },
@@ -390,7 +391,7 @@ export function supportGuoba() {
                 label: "绘画模型",
                 component: "Input",
                 required: true,
-                bottomHelpMessage: "设置模型名称，例如：Qwen/Qwen-Image",
+                bottomHelpMessage: "设置模型名称，例如：Qwen/Qwen-Image；Gemini格式填模型 id，例如：gemini-2.5-flash-image 或 gemini-nano-banana-3",
                 componentProps: {
                   placeholder: 'Qwen/Qwen-Image',
                 },
@@ -399,7 +400,7 @@ export function supportGuoba() {
                 field: "enableImageUpload",
                 label: "支持图生图",
                 component: "Switch",
-                bottomHelpMessage: "开启后将支持上传引用的图片",
+                bottomHelpMessage: "开启后将支持上传引用的图片；Gemini 格式只接受 PNG / JPEG / WEBP",
               },
               {
                 field: "enableGeneratePrompt",
@@ -411,7 +412,13 @@ export function supportGuoba() {
                 field: "extraParams",
                 label: "额外参数",
                 component: "InputTextArea",
-                bottomHelpMessage: "设置额外参数，使用JSON格式，例如：{\"seed\": -1}",
+                bottomHelpMessage: "设置额外参数，使用JSON格式，例如：{\"seed\": -1}；Gemini 格式会合并进 generationConfig（Gemini 不支持 seed），例如：{\"temperature\":0.7} 或 {\"imageConfig\":{\"aspectRatio\":\"16:9\"}}",
+              },
+              {
+                field: "geminiIgnoreSafety",
+                label: "忽略安全拦截",
+                component: "Switch",
+                bottomHelpMessage: "仅 Gemini格式 生效：开启后请求会带上 BLOCK_NONE 安全设置；部分中转不认识该字段会直接报错，默认关闭",
               },
               {
                 field: "remark",

@@ -218,9 +218,16 @@ export class bilitv extends plugin {
             return false
         }
 
+        // playurl 可能只返回 dash 段或空 durl，取不到直链就没法下载
+        const playUrl = res.data?.durl?.[0]?.url
+        if (!playUrl) {
+            e.reply("视频解析失败：未获取到播放地址", true)
+            return false
+        }
+
         // 先检查视频文件大小
         try {
-            const headResponse = await fetch(res.data.durl[0].url, {
+            const headResponse = await fetch(playUrl, {
                 method: 'HEAD',
                 headers: BILI_HEADERS
             });
@@ -241,7 +248,8 @@ export class bilitv extends plugin {
             }
         } catch (sizeCheckError) {
             logger.info(`视频大小检查失败，将判断视频时长: ${sizeCheckError.message}`);
-            if (res.data.duration > (10 * 60)) {
+            const duration = res.data?.duration || 0
+            if (duration > (10 * 60)) {
                 e.reply(`视频时长 ${(res.data.duration / 60).toFixed(1)} 分钟，人家不敢解析QAQ`, true)
                 // 时长超限同样是明确策略 + 已回复提示 -> return true 消费消息，避免重复解析/下载
                 return true;
@@ -250,7 +258,7 @@ export class bilitv extends plugin {
 
         // 根据配置决定是否使用 NapCat 流式上传发送
         const sfConfig = Config.getConfig();
-        const videoBuffer = Buffer.from(await (await fetch(res.data.durl[0].url, {
+        const videoBuffer = Buffer.from(await (await fetch(playUrl, {
             headers: BILI_HEADERS
         })).arrayBuffer());
         if (sfConfig.napcat_stream_video && e.bot?.sendApi) {

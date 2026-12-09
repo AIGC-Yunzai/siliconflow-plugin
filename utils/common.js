@@ -99,6 +99,81 @@ export function writeYaml(filePath, data) {
 }
 
 /**
+ * @description: 按云崽原生格式输出"指令开始处理"日志
+ * 用于 rule 里设了 log: false、但仍想在控制台看到触发记录的指令。
+ * 颜色与 lib/plugins/loader.js 里的一致：logText 青+红、logFnc 蓝、[开始处理] 黄
+ * @param {*} e 事件对象（e.logText / e.logFnc 由 loader 在调用 fnc 前注入）
+ */
+export function logCommandStart(e) {
+  if (!e?.logText) return
+
+  // 控制台开在 debug 级别时，loader 自己已经打过一条 debug 版，别重复
+  const levelName = String(logger.level?.levelStr || logger.level || '').toLowerCase()
+  if (levelName === 'debug' || levelName === 'trace' || levelName === 'all') return
+
+  const line = `${e.logText}${e.logFnc || ''}${logger.yellow('[开始处理]')}`
+  if (typeof Bot !== 'undefined' && typeof Bot.makeLog === 'function') {
+    Bot.makeLog('info', line, false)
+  } else {
+    logger.info(line)
+  }
+}
+
+/**
+ * @description: 日志用：JSON 化并截断超长字符串（base64 之类），避免刷屏
+ * @param {*} value 任意值
+ * @param {number} maxLength 整体最长长度
+ * @return {string}
+ */
+export function stringifyForLog(value, maxLength = 1200) {
+  let text
+  try {
+    text = JSON.stringify(value, (key, val) => {
+      // 图可能以 {type:'Buffer', data:[137,80,...]} 或纯数字数组的形式出现，先挡住再序列化
+      if (val && typeof val === 'object' && val.type === 'Buffer' && Array.isArray(val.data)) {
+        return `[Buffer ${val.data.length} 字节已省略]`
+      }
+      if (Array.isArray(val) && val.length > 50) {
+        return `[数组 ${val.length} 项已省略]`
+      }
+      if (typeof val === 'string' && val.length > 120) {
+        return `${val.slice(0, 60)}…（共 ${val.length} 字）`
+      }
+      return val
+    })
+  } catch (err) {
+    text = String(value)
+  }
+  if (!text) return '（空）'
+  return text.length > maxLength ? `${text.slice(0, maxLength)}…（共 ${text.length} 字）` : text
+}
+
+/**
+ * @description: 模型返回的文本压成一行，供日志查看（去掉 base64、压缩空白、超长截断）
+ * @param {*} text 模型返回的文本
+ * @param {number} max 最长保留字数
+ * @return {string}
+ */
+export function summarizeReplyText(text, max = 300) {
+  if (text === undefined || text === null || text === '') return '（空）'
+  let str = text
+  if (typeof str !== 'string') {
+    try {
+      str = JSON.stringify(str)
+    } catch (err) {
+      str = String(str)
+    }
+  }
+  const flat = str
+    .replace(/data:image\/[a-zA-Z]+[:;]base64,[A-Za-z0-9+/=]+/g, '[图片base64已省略]')
+    .replace(/base64:\/\/[A-Za-z0-9+/=]{40,}/g, '[图片base64已省略]')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!flat) return '（空）'
+  return flat.length > max ? `${flat.slice(0, max)}…（共 ${flat.length} 字）` : flat
+}
+
+/**
  * @description: 获取适配器Uin
  * @param {*} e
  * @return {*}
@@ -107,12 +182,9 @@ export function getUin(e) {
   if (e?.self_id) return e.self_id
   if (e?.bot?.uin) return e.bot.uin
   if (Array.isArray(Bot.uin)) {
-    Bot.uin.forEach((u) => {
-      if (Bot[u].self_id) {
-        return Bot[u].self_id
-      }
-    })
-    return Bot.uin[Bot.uin.length - 1]
+    // forEach 里的 return 出不去的，这里要找"第一个有 self_id 的 uin"
+    const uin = Bot.uin.find((u) => Bot[u]?.self_id)
+    return uin ? Bot[uin].self_id : Bot.uin[Bot.uin.length - 1]
   } else return Bot.uin
 }
 

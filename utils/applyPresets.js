@@ -50,18 +50,20 @@ export async function applyPresets(text, config, e = {}) {
     const sortedPresets = [...presets]
         .filter(p => p.name && p.prompt)
         .map(p => {
-            const nameTrimmed = p.name.trim();
+            const nameTrimmed = String(p.name).trim();
             const regexStr = config.antiMisoperation
                 ? `\\{预设:${escapeRegExp(nameTrimmed)}\\}`
                 : escapeRegExp(nameTrimmed);
             return {
                 name: nameTrimmed,
-                prompt: p.prompt.trim(),
+                prompt: String(p.prompt).trim(),
                 isOnlyMaster: !!p.isOnlyMaster,
                 images: normalizeImages(p.images),
                 regex: new RegExp(regexStr, 'gi')
             };
         })
+        // 名字 trim 后为空会产生空正则，exec 会零长死循环，直接丢掉
+        .filter(p => p.name)
         .sort((a, b) => b.name.length - a.name.length)
 
     // 收集所有匹配项并按位置排序
@@ -70,6 +72,11 @@ export async function applyPresets(text, config, e = {}) {
         let match
         preset.regex.lastIndex = 0
         while ((match = preset.regex.exec(text)) !== null) {
+            // 兜底：任何零长匹配都推进 lastIndex，避免死循环
+            if (!match[0]) {
+                preset.regex.lastIndex++
+                continue
+            }
             allMatches.push({
                 start: match.index,
                 end: match.index + match[0].length,

@@ -4,13 +4,34 @@ import Config from '../components/Config.js'
 import common from '../../../lib/common/common.js';
 import { handleParam } from '../utils/parse_Oai.js'
 import { memberControlProcess } from '../utils/memberControl.js'
-import { hidePrivacyInfo } from '../utils/common.js'
+import { hidePrivacyInfo, logCommandStart, stringifyForLog } from '../utils/common.js'
 import {
     parseSourceImg,
     url2Base64,
     getMediaFrom_awaitContext,
 } from '../utils/getImg.js'
 import { applyPresets, mergePresetImages } from '../utils/applyPresets.js'
+import {
+    assertSupportedImages,
+    buildGeminiRequestBody,
+    buildGeminiRequest,
+    parseExtraParams,
+    parseGeminiResponse,
+} from '../utils/dd_gemini.js'
+
+/** 接口格式在 #sfdd接口列表 中的显示名 */
+const FORMAT_LABEL = {
+    modelscope: '魔搭',
+    nebius: 'Nebius',
+    openai: 'OpenAI',
+    gemini: 'Gemini',
+};
+
+/** 各格式允许的最大出图面积（像素）；Gemini 只取比例，所以不做裁剪 */
+const MAX_AREA_BY_FORMAT = {
+    openai: 8294400,
+    gemini: Number.MAX_SAFE_INTEGER,
+};
 
 export class DD_Painting extends plugin {
     constructor() {
@@ -35,6 +56,7 @@ export class DD_Painting extends plugin {
                 {
                     reg: '^#(d|D)(?!d|D)(.+)',
                     fnc: 'dd_custom_command',
+                    log: false
                 },
                 {
                     reg: '^#(sf|SF)(dd|DD)帮助$',
@@ -106,7 +128,7 @@ export class DD_Painting extends plugin {
             const apiIndex = apiList.indexOf(matchedApi) + 1
 
             // 使用指定接口绘图
-            return await this.dd_draw_with_api(e, content, apiIndex, config_date)
+            return await this.drawWithLog(e, content, apiIndex, config_date)
         }
 
         // 尝试匹配数字命令（支持无空格情况）
@@ -125,7 +147,7 @@ export class DD_Painting extends plugin {
                 }
 
                 // 使用指定接口绘图
-                return await this.dd_draw_with_api(e, content, apiIndex, config_date)
+                return await this.drawWithLog(e, content, apiIndex, config_date)
             }
         }
 
@@ -141,7 +163,7 @@ export class DD_Painting extends plugin {
                 const apiIndex = apiList.findIndex(api => api.customCommand === cmd)
                 if (apiIndex !== -1) {
                     // 使用指定接口绘图
-                    return await this.dd_draw_with_api(e, content, apiIndex + 1, config_date)
+                    return await this.drawWithLog(e, content, apiIndex + 1, config_date)
                 }
 
                 // 尝试解析为数字索引
@@ -154,7 +176,7 @@ export class DD_Painting extends plugin {
                     }
 
                     // 使用指定接口绘图
-                    return await this.dd_draw_with_api(e, content, index, config_date)
+                    return await this.drawWithLog(e, content, index, config_date)
                 }
             }
         }
@@ -180,6 +202,12 @@ export class DD_Painting extends plugin {
             let requestUrl, payload
 
             const formatType = apiConfig.formatType;
+
+            // Gemini 格式（v1beta generateContent）独立处理，见 callGeminiDrawingAPI
+            if (formatType === 'gemini') {
+                return await this.callGeminiDrawingAPI(apiConfig, param);
+            }
+
             if (formatType === 'modelscope') {
                 requestUrl = `https://api-inference.modelscope.cn/v1/images/generations`;
                 const basePayload = {
@@ -514,6 +542,100 @@ export class DD_Painting extends plugin {
         }
     }
 
+    /**
+     * @description: Gemini 格式绘画（v1beta generateContent）
+     * @param {object} apiConfig DD 接口配置
+     * @param {object} param handleParam 解析结果
+     * @return {object} { success, imageData, imageDataList, revised_prompt, payload, error }
+     */
+    async callGeminiDrawingAPI(apiConfig, param = {}) {
+        const apiKey = this.getRandomApiKey(apiConfig.apiKey);
+        if (!apiKey) return { success: false, error: '接口未配置 API Key' };
+        if (!apiConfig.model) return { success: false, error: '接口未配置绘画模型' };
+
+        const extraParams = parseExtraParams(apiConfig.extraParams);
+        if (extraParams.error) {
+            logger.error(`[sf插件][dd]Gemini 解析额外参数失败: ${extraParams.error.message}`);
+        }
+
+        const body = buildGeminiRequestBody({
+            prompt: param.input || '',
+            images: param.source_images || [],
+            parameters: param.parameters || {},
+            extraParams: extraParams.value,
+            enableSafety: apiConfig.geminiIgnoreSafety === true,
+        });
+
+        const { url, headers } = buildGeminiRequest({
+            baseUrl: apiConfig.baseUrl,
+            model: apiConfig.model,
+            apiKey,
+        });
+
+        // 日志与错误信息里都不能出现明文 Key
+        const maskKey = (text) => String(text || '').split(apiKey).join('****');
+
+        // 日志里直接打码 query 上的 key（maskKey 只能替换原始 key，URL 里的 key 是编码后的）
+        logger.info(`[sf插件][dd]Gemini 请求: ${url.replace(/([?&]key=)[^&]*/, '$1****')}`);
+
+        let response;
+        try {
+            response = await fetch(url, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(body),
+            });
+        } catch (error) {
+            const message = maskKey(error?.message || error);
+            logger.error(`[sf插件][dd]Gemini 请求异常: ${message}`);
+            return { success: false, error: `Gemini 请求失败: ${message}` };
+        }
+
+        const rawText = await response.text();
+        let data = null;
+        try {
+            data = rawText ? JSON.parse(rawText) : null;
+        } catch {
+            data = null;
+        }
+
+        if (!response.ok) {
+            const message = maskKey(data?.error?.message || rawText || `HTTP ${response.status}`);
+            logger.error(`[sf插件][dd]Gemini 请求失败: ${response.status}`, message);
+            return {
+                success: false,
+                error: `Gemini API 响应错误 ${response.status}: ${message.slice(0, 300)}`,
+            };
+        }
+
+        const parsed = parseGeminiResponse(data);
+        if (!parsed.images.length) {
+            // 出问题时把请求参数与上游原始响应一起打出来，方便判断是没给图、还是字段形状和预期不一样
+            logger.info(`[sf插件][dd]Gemini 请求参数: ${stringifyForLog(body.generationConfig)}`)
+            logger.info(`[sf插件][dd]Gemini 原始响应: ${maskKey(stringifyForLog(data))}`)
+            logger.warn(`[sf插件][dd]Gemini 未返回图片: ${maskKey(parsed.error)}`);
+            return { success: false, error: parsed.error };
+        }
+
+        // 参数详情只展示有用信息，避免把 base64 刷进转发消息
+        // 比例已经在 generationConfig.imageConfig.aspectRatio 里，不再单列一行
+        const displayPayload = {
+            model: apiConfig.model,
+            generationConfig: body.generationConfig,
+        };
+        if ((param.source_images || []).length) {
+            displayPayload.referenceImages = `${param.source_images.length} 张`;
+        }
+
+        return {
+            success: true,
+            imageData: parsed.images[0],
+            imageDataList: parsed.images,
+            revised_prompt: param.input,
+            payload: displayPayload,
+        };
+    }
+
     normalizeImageData(imageData) {
         if (typeof imageData !== 'string' || !imageData) return null;
         if (imageData.startsWith('http') || imageData.startsWith('base64://') || imageData.startsWith('data:')) {
@@ -606,6 +728,14 @@ export class DD_Painting extends plugin {
     }
 
     /**
+     * @description: 命中自定义/数字指令后进入绘图（规则本身是 log: false，
+     * 触发日志在 dd_draw_with_api 里、通过权限与 CD 判定之后才打）
+     */
+    async drawWithLog(e, content, apiIndex, config_date) {
+        return await this.dd_draw_with_api(e, content, apiIndex, config_date, true)
+    }
+
+    /**
      * @description: 使用指定接口绘图
      * @param {*} e
      * @param {*} prompt
@@ -613,7 +743,7 @@ export class DD_Painting extends plugin {
      * @param {*} config_date
      * @return {*}
      */
-    async dd_draw_with_api(e, prompt, apiIndex, config_date = null) {
+    async dd_draw_with_api(e, prompt, apiIndex, config_date = null, logStart = false) {
         // 读取配置
         if (!config_date)
             config_date = Config.getConfig();
@@ -638,7 +768,10 @@ export class DD_Painting extends plugin {
 
         e.dd_parse_Oai = {
             formatType: apiConfig.formatType,
-            maxArea: apiConfig.formatType === 'openai' ? 8294400 : 1048576,
+            // Gemini 只取比例、不认像素，所以不做面积裁剪（否则会把 21:9 削成别的比例）
+            maxArea: MAX_AREA_BY_FORMAT[apiConfig.formatType] ?? 1048576,
+            // Gemini 不解析“X张”：张数交给上游，提示词原样保留，额度也就按一次请求计
+            skipPicNum: apiConfig.formatType === 'gemini',
             useScaleParam: true,
         };
 
@@ -656,6 +789,8 @@ export class DD_Painting extends plugin {
             dailyLimit: apiConfig.dd_dailyLimit,
             unlimitedUsers: apiConfig.dd_unlimitedUsers,
             onlyGroupID: apiConfig.dd_onlyGroupID,
+            // 张数已在解析阶段丢掉（skipPicNum），这里拿到的 paintCount 对 Gemini 恒为 1：
+            // 一次请求算一次额度，上游返回几张就发几张
             operationCount: paintCount,
         }
         const result_member = await memberControlProcess(e, memberConfig);
@@ -664,6 +799,9 @@ export class DD_Painting extends plugin {
                 e.reply(result_member.message, true, { recallMsg: 60 });
             return true;
         }
+
+        // #d 的规则是 log: false，走到这里才是真的要通过：接口存在、有权限、CD 和次数都过了
+        if (logStart) logCommandStart(e);
 
         // 处理引用图片
         await parseSourceImg(e, true, { maxCollectedImages });
@@ -726,6 +864,16 @@ export class DD_Painting extends plugin {
         if (source_images.length > 0) {
             param.souce_image_base64 = source_images[0];
             param.source_images = source_images;
+
+            // 参考图格式不合法时在扣额度前就拦掉，别让用户白掉一次 CD
+            if (apiConfig.formatType === 'gemini') {
+                try {
+                    assertSupportedImages(source_images);
+                } catch (error) {
+                    await e.reply(error.message, true);
+                    return true;
+                }
+            }
         }
 
         await result_member.record();
@@ -875,7 +1023,7 @@ export class DD_Painting extends plugin {
             const isUsing = currentApi === originalIndex;
             const remark = api.remark ? ` - ${api.remark}` : '';
             const modelInfo = api.model ? ` [${api.model}]` : '';
-            const formatInfo = api.formatType ? ` (${api.formatType === 'modelscope' ? '魔搭' : api.formatType})` : '';
+            const formatInfo = api.formatType ? ` (${FORMAT_LABEL[api.formatType] || api.formatType})` : '';
             const customCmd = api.customCommand ? ` (#d${api.customCommand})` : '';
             msg.push(`${originalIndex}. 接口${originalIndex}${remark}${modelInfo}${formatInfo}${customCmd}${isUsing ? ' [当前使用]' : ''}`);
         })
@@ -964,6 +1112,13 @@ export class DD_Painting extends plugin {
 
 3. 接口格式说明：
    - ModelScope格式：兼容ModelScope的异步任务API格式
+   - Nebius格式：兼容Nebius Studio的 /images/generations 接口
+   - OpenAI格式绘画API：兼容 /images/generations 接口，支持 2160*3840 强制宽高等语法
+   - Gemini格式绘画API：兼容 /v1beta/models/{模型}:generateContent 接口（大香蕉等）
+     该格式不认 宽*高 像素 与 X张：像素只用来折算比例、不下发给模型，张数不解析也不多扣额度；
+     想让模型一次出多张，直接在提示词里写「返回2张图片」，它给几张就发几张；
+     只按比例出图：用 --16:9 指定比例；
+     提示词里也可以直接写高级参数，如 --topP 0.5、--imageConfig.aspectRatio 16:9
    - 自定义格式：通过设置"响应格式路径"支持其他API格式
 
 4. 参数说明：
@@ -975,7 +1130,7 @@ export class DD_Painting extends plugin {
    - 响应格式路径：从API响应中提取图片数据的路径，例如"images[0].url"
 
 5. 注意事项：
-   - 当前版本暂不支持图生图功能
+   - 图生图需要接口开启「支持图生图」，Gemini 格式只接受 PNG / JPEG / WEBP
    - 请确保接口配置正确，包括API密钥和基础URL
    - 部分接口可能需要特定的提示词格式，请参考接口说明
    - 对于非标准API响应格式，请设置"响应格式路径"以正确提取图片数据`]

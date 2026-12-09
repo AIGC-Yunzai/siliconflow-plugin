@@ -152,11 +152,6 @@ export class help extends plugin {
                         "desc": "获取 fish 同传帮助信息"
                     },
                     {
-                        "icon": 92,
-                        "title": "#sf设置[ss|gg]图片模式 [开|关]",
-                        "desc": "设置ss和gg的图片回复模式"
-                    },
-                    {
                         "icon": 38,
                         "title": "#sf更新",
                         "desc": "更新本插件"

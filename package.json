@@ -4,7 +4,7 @@
   "description": "Yunzai-Bot插件",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
   },
   "type": "module",
   "module": "index.js",

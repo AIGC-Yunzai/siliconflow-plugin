@@ -112,13 +112,22 @@ async function checkCD(userId, groupId, feature, currentTime, cdTime, cdMultiple
     const cdData = await redis.get(cdKey)
 
     if (cdData) {
+        // Redis 里可能是旧格式或脏数据，解析失败就当没有 CD（下面会走 allowed: true）
+        let cd = {}
+        try {
+            cd = JSON.parse(cdData) || {}
+        } catch (error) {
+            logger.warn(`[${feature}] CD 数据损坏，已清理: ${error.message}`)
+            await clearCD(userId, groupId, feature)
+        }
+
         const {
             lastTime,
             totalCdTime,
             operationCount: lastOperationCount,
             cdMultiple: lastCdMultiple,
             isMuteCD: isFromMute
-        } = JSON.parse(cdData)
+        } = cd
 
         const seconds = currentTime.diff(moment(lastTime), "seconds")
 
@@ -278,7 +287,16 @@ export async function getRemainingCD(userId, groupId, feature) {
 
     if (!cdData) return 0
 
-    const { lastTime, totalCdTime } = JSON.parse(cdData)
+    let cd = {}
+    try {
+        cd = JSON.parse(cdData) || {}
+    } catch (error) {
+        logger.warn(`[${feature}] CD 数据损坏，已清理: ${error.message}`)
+        await redis.del(cdKey)
+        return 0
+    }
+
+    const { lastTime, totalCdTime } = cd
     const currentTime = moment()
     const seconds = currentTime.diff(moment(lastTime), "seconds")
     const remaining = totalCdTime - seconds

@@ -22,7 +22,7 @@ import {
     clearAllContext,
     clearContextByCount,
 } from '../utils/context.js'
-import { getUin } from '../utils/common.js'
+import { getUin, logCommandStart, summarizeReplyText, stringifyForLog } from '../utils/common.js'
 import { WebSocketServer } from 'ws';
 import { createServer } from 'http';
 import fs from 'fs';
@@ -49,6 +49,20 @@ var Ws_Server = {};
 
 // 初始化 WebUI 服务（新版）或旧版 WebSocket 服务
 init_server();
+
+/**
+ * @description: 把一条图片数据转成 image 段
+ * http 直链直接交给框架去取（仅绘画模式可能从返回文本里提取出直链），
+ * 其余按 base64 处理；不能一律加 base64:// 前缀，否则直链会变成坏图。
+ * @param {string} image 图片数据或直链
+ * @return {object} image 段
+ */
+function toImageSegment(image) {
+    if (typeof image === 'string' && /^https?:\/\//i.test(image)) {
+        return { ...segment.image(image), origin: true };
+    }
+    return { ...segment.image(`base64://${String(image).replace(/^data:image\/\w+;base64,/, "")}`), origin: true };
+}
 
 export class SF_Painting extends plugin {
     constructor() {
@@ -435,6 +449,9 @@ export class SF_Painting extends plugin {
         if (config.switch_ChatCooldown)
             await ChatCooldown.start(e.user_id, e.group_id)
 
+        // 到这里确定要进入对话了，才补触发日志（规则本身 log: false）
+        logCommandStart(e);
+
         // 根据配置和搜索关键词决定使用哪个命令
         return (config.defaultCommand === 'ss' && !hasSearchKeyword) ? this.sf_chat(e, config) : this.gg_chat(e, config)
     }
@@ -605,6 +622,8 @@ export class SF_Painting extends plugin {
                     config_date.webUI.auth.password = value;
                     break
                 default:
+                    // 有一批设置项的分支已停用（正则里仍保留备选），命中时给条 debug 便于排查
+                    logger.debug(`[sf插件]设置项 ${type} 暂无对应处理`)
                     return
             }
             Config.setConfig(config_date)
@@ -773,7 +792,20 @@ export class SF_Painting extends plugin {
 输入 QQ: ${userQQ}
 输入验证码: ${code}`)
 
-        e.reply(await common.makeForwardMsg(e, forwardMsg, e.msg));
+        // 验证码等同于登录凭据，群里只提示，内容走私聊
+        const loginMsg = await common.makeForwardMsg(e, forwardMsg, e.msg);
+        if (!e.isGroup) {
+            await e.reply(loginMsg);
+            return;
+        }
+
+        try {
+            await e.friend.sendMsg(loginMsg);
+            await e.reply('登录信息已私聊发送，请查看私聊', true);
+        } catch (error) {
+            logger.error(`[sf插件]私聊发送登录信息失败: ${error.message}`);
+            await e.reply('私聊发送失败：请先添加机器人为好友，再私聊发送 #sf登录', true);
+        }
     }
 
     /**
@@ -958,6 +990,9 @@ export class SF_Painting extends plugin {
             if ((e.isGroup || e.group_id) && !(e.atme || e.atBot || (e.at === e.self_id)))
                 return false
         }
+
+        // 到这里才算真的要回复，补一条触发记录（规则本身 log: false，避免每条普通消息都刷屏）
+        logCommandStart(e);
 
         // 处理 昵称
         try {
@@ -1363,11 +1398,7 @@ export class SF_Painting extends plugin {
                         // 如果markdown生成失败，使用普通方式发送
                         const replyArray = [cleanedAnswer];
                         generatedImageArray.forEach((imageBase64) => {
-                            if (imageBase64.startsWith('http')) {
-                                replyArray.push({ ...segment.image(imageBase64), origin: true });
-                            } else {
-                                replyArray.push({ ...segment.image(`base64://${imageBase64.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
-                            }
+                            replyArray.push(toImageSegment(imageBase64));
                         });
                         await e.reply(replyArray, quoteMessage);
                     }
@@ -1375,11 +1406,7 @@ export class SF_Painting extends plugin {
                     if (forwardMessage) {
                         const forwardMsg = [];
                         generatedImageArray.forEach((imageBase64) => {
-                            if (imageBase64.startsWith('http')) {
-                                forwardMsg.push({ ...segment.image(imageBase64), origin: true });
-                            } else {
-                                forwardMsg.push({ ...segment.image(`base64://${imageBase64.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
-                            }
+                            forwardMsg.push(toImageSegment(imageBase64));
                         });
                         forwardMsg.push(...(splitString_Enter(cleanedAnswer)));
                         // 如果有思考过程且开启了转发思考
@@ -1394,11 +1421,7 @@ export class SF_Painting extends plugin {
                     if (!paintModel)
                         replyArray.push(cleanedAnswer)
                     generatedImageArray.forEach((imageBase64) => {
-                        if (imageBase64.startsWith('http')) {
-                            replyArray.push({ ...segment.image(imageBase64), origin: true });
-                        } else {
-                            replyArray.push({ ...segment.image(`base64://${imageBase64.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
-                        }
+                        replyArray.push(toImageSegment(imageBase64));
                     });
                     await e.reply(replyArray, quoteMessage);
 
@@ -1475,7 +1498,7 @@ export class SF_Painting extends plugin {
             if (needRetryForImage) {
                 for (let attempt = 0; attempt <= mustReturnImgRetriesTimes; attempt++) {
                     if (attempt > 0) {
-                        logger.info(`[sf插件][generatePrompt] 第 ${attempt} 次重试，原因：未返回图片`);
+                        logger.info(`[sf插件][generatePrompt] 第 ${attempt} 次重试，原因：未返回图片；上一轮返回文本：${summarizeReplyText(lastResult?.content)}`);
                     }
 
                     lastResult = await executeRequest();
@@ -1518,9 +1541,10 @@ export class SF_Painting extends plugin {
                 // 如果不是错误，直接返回结果（可能是未返回图片的正常结果）
                 if (!lastResult.isError) {
                     if (mustReturnImgRetriesTimes > 0) {
-                        logger.warn(`[sf插件][generatePrompt] 重试 ${mustReturnImgRetriesTimes} 次后仍未返回图片`);
+                        logger.warn(`[sf插件][generatePrompt] 重试 ${mustReturnImgRetriesTimes} 次后仍未返回图片；最后一次返回文本：${summarizeReplyText(lastResult?.content)}`);
                     }
-                    return lastResult;
+                    this.logEmptyDrawing('ss', lastResult, opt);
+                    return this.fallbackEmptyResult(lastResult, 'content', 'imageBase64Array', opt.paintModel || opt.mustReturnImgRetriesTimes > 0);
                 }
             } else {
                 // 不需要检查图片，直接执行
@@ -1540,7 +1564,8 @@ export class SF_Painting extends plugin {
                             lastResult.content = extracted.cleanedText;
                         }
                     }
-                    return lastResult;
+                    this.logEmptyDrawing('ss', lastResult, opt);
+                    return this.fallbackEmptyResult(lastResult, 'content', 'imageBase64Array', opt.paintModel || opt.mustReturnImgRetriesTimes > 0);
                 }
 
                 logger.warn(`[sf插件][generatePrompt] 检测到错误返回: ${lastResult.content}`);
@@ -1644,6 +1669,16 @@ export class SF_Painting extends plugin {
                 return {
                     content: data.choices[0].message.content,
                     imageBase64Array: imageBase64Array,
+                    // 只在最终判定"该出图却没出图"时才会被打印，避免每轮重试各打一遍
+                    rawForLog: {
+                        params: {
+                            model: requestBody.model,
+                            messages: requestBody.messages?.length ?? 0,
+                            tools: requestBody.tools ? 'on' : 'off',
+                            response_format: requestBody.response_format || null
+                        },
+                        response: data
+                    },
                     isError: false
                 };
             } else {
@@ -2273,11 +2308,11 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
                                 if (pair.text) {
                                     forwardMsg.push(...(splitString_Enter(pair.text)));
                                 }
-                                forwardMsg.push({ ...segment.image(`base64://${pair.image.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
+                                forwardMsg.push(toImageSegment(pair.image));
                             });
                         } else {
                             imageBase64.forEach((imgData) => {
-                                forwardMsg.push({ ...segment.image(`base64://${imgData.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
+                                forwardMsg.push(toImageSegment(imgData));
                             });
                             forwardMsg.push(...(splitString_Enter(answer)));
                         }
@@ -2292,11 +2327,8 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
                     }
                 } else {
                     if (paintModel) {
-                        const replyArray = [];
-                        imageBase64.forEach((imageBase64) => {
-                            replyArray.push({ ...segment.image(`base64://${imageBase64.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
-                        });
-                        await e.reply(replyArray, quoteMessage);
+                        // 这里 imageBase64 必定非空；一张图都没提取到的情况会落到下方的纯文本分支
+                        await e.reply(imageBase64.map((img) => toImageSegment(img)), quoteMessage);
                     }
                     // 非markdown模式，使用配对方式发送
                     else {
@@ -2363,14 +2395,14 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
                     if (pair.text) {
                         replyArray.push(pair.text);
                     }
-                    replyArray.push({ ...segment.image(`base64://${pair.image.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
+                    replyArray.push(toImageSegment(pair.image));
                     await e.reply(replyArray, quoteMessage);
                 }
             } else {
-                // 没有配对信息时使用原来的方式
+                // 没有配对信息时使用原来的方式（模型只回文字时 imageBase64 为 null）
                 const replyArray = [answer];
-                imageBase64.forEach((imgData) => {
-                    replyArray.push({ ...segment.image(`base64://${imgData.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
+                (imageBase64 || []).forEach((imgData) => {
+                    replyArray.push(toImageSegment(imgData));
                 });
                 await e.reply(replyArray, quoteMessage);
             }
@@ -2378,11 +2410,50 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
             logger.error('[sf插件] 发送配对回复时发生错误：', error);
             // 如果配对发送失败，使用普通方式
             const replyArray = [answer];
-            imageBase64.forEach((imgData) => {
-                replyArray.push({ ...segment.image(`base64://${imgData.replace(/^data:image\/\w+;base64,/, "")}`), origin: true });
+            (imageBase64 || []).forEach((imgData) => {
+                replyArray.push(toImageSegment(imgData));
             });
             await e.reply(replyArray, quoteMessage);
         }
+    }
+
+    /**
+     * @description: 该出图却没出图时，把请求参数与上游原始响应打出来
+     * 放在"最终判定"处调用，保证一次请求只打一次，而不是每轮重试各打一遍
+     * @param {string} tag ss / gg
+     * @param {object} result 响应结果
+     * @param {object} opt 本次请求的可选项
+     */
+    logEmptyDrawing(tag, result, opt = {}) {
+        if (!result || result.isError) return
+        // 只认"确实在要图"的场景：仅绘画模式，或明确要求必须返回图片
+        if (!(opt.paintModel || opt.mustReturnImgRetriesTimes > 0)) return
+        const images = result.imageBase64 || result.imageBase64Array
+        if (Array.isArray(images) && images.length > 0) return
+        if (!result.rawForLog) return
+
+        logger.info(`[sf插件][${tag}]绘画请求参数: ${stringifyForLog(result.rawForLog.params)}`)
+        logger.info(`[sf插件][${tag}]绘画原始响应: ${stringifyForLog(result.rawForLog.response)}`)
+    }
+
+    /**
+     * @description: 模型既没返回图片、也没返回任何文字时，补一句可读提示
+     * 否则调用方会 reply 空字符串，用户那边什么都看不到
+     * @param {object} result 响应结果对象
+     * @param {string} textField 文本字段名（#g 是 answer，#s 是 content）
+     * @param {string} imageField 图片数组字段名
+     * @param {boolean} enabled 只在绘画场景启用，普通对话返回空白时不该冒充成"没出图"
+     * @return {object} 同一个 result
+     */
+    fallbackEmptyResult(result, textField = 'answer', imageField = 'imageBase64', enabled = true) {
+        if (!result || result.isError) return result
+        if (!enabled) return result
+        if (Array.isArray(result[imageField]) && result[imageField].length > 0) return result
+        if (String(result[textField] || '').trim()) return result
+
+        logger.warn('[sf插件]接口既未返回图片也未返回文字，已提示用户')
+        result[textField] = '接口没有返回图片，也没有返回任何文字，可能是接口异常或被模型拒绝，请稍后重试或换一个接口'
+        return result
     }
 
     /**
@@ -2417,7 +2488,7 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
             if (needRetryForImage) {
                 for (let attempt = 0; attempt <= mustReturnImgRetriesTimes; attempt++) {
                     if (attempt > 0) {
-                        logger.info(`[sf插件][generateGeminiPrompt] 第 ${attempt} 次重试，原因：未返回图片`);
+                        logger.info(`[sf插件][generateGeminiPrompt] 第 ${attempt} 次重试，原因：未返回图片；上一轮返回文本：${summarizeReplyText(lastResult?.answer)}`);
                     }
 
                     lastResult = await executeRequest();
@@ -2445,9 +2516,10 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
                 // 如果不是错误，直接返回结果（可能是未返回图片的正常结果）
                 if (!lastResult.isError) {
                     if (mustReturnImgRetriesTimes > 0) {
-                        logger.warn(`[sf插件][generateGeminiPrompt] 重试 ${mustReturnImgRetriesTimes} 次后仍未返回图片`);
+                        logger.warn(`[sf插件][generateGeminiPrompt] 重试 ${mustReturnImgRetriesTimes} 次后仍未返回图片；最后一次返回文本：${summarizeReplyText(lastResult?.answer)}`);
                     }
-                    return lastResult;
+                    this.logEmptyDrawing('gg', lastResult, opt);
+                    return this.fallbackEmptyResult(lastResult, 'answer', 'imageBase64', opt.paintModel || opt.mustReturnImgRetriesTimes > 0);
                 }
             } else {
                 // 不需要检查图片，直接执行
@@ -2455,7 +2527,8 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
 
                 // 如果没有错误，直接返回
                 if (!lastResult.isError) {
-                    return lastResult;
+                    this.logEmptyDrawing('gg', lastResult, opt);
+                    return this.fallbackEmptyResult(lastResult, 'answer', 'imageBase64', opt.paintModel || opt.mustReturnImgRetriesTimes > 0);
                 }
 
                 logger.warn(`[sf插件][generateGeminiPrompt] 检测到错误返回: ${lastResult.answer}`);
@@ -2645,12 +2718,48 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
                 if (sources.length > 0)
                     logger.debug("[sf插件]信息来源：" + JSON.stringify(sources))
 
+                // 仅绘画模式：部分中转（如 vcndes）不返回 inlineData，而是把图片以 markdown 链接塞进文字里，
+                // 这里把链接提取出来交给下面的发送逻辑，顺便把文本里的链接清掉
+                if (opt.paintModel && answer) {
+                    const extracted = extractBase64Images(answer, false);
+                    if (extracted.hasImages) {
+                        const extractedImages = extracted.imageBase64Array || [];
+                        if (imageBase64Array.length === 0) {
+                            imageBase64Array = extractedImages.slice();
+                        } else {
+                            // 混排时（部分图走 inlineData、部分以链接给出）把不重复的链接图补上，别只清文本
+                            for (const img of extractedImages) {
+                                if (imageBase64Array.includes(img)) continue;
+                                imageBase64Array.push(img);
+                                // markdown / 转发分支只遍历 textImagePairs，这里补一条占位配对，否则链接图会丢
+                                textImagePairs.push({ text: '', image: img, index: imageBase64Array.length - 1 });
+                            }
+                        }
+                        if (extractedImages.length) {
+                            logger.info(`[sf插件]从返回文本中提取到 ${extractedImages.length} 张图片`);
+                        }
+                        answer = extracted.cleanedText;
+
+                        // 配对文本里可能留着同一个链接，一并清掉，否则配对发送会把原文再发一遍
+                        for (const pair of textImagePairs) {
+                            if (!pair.text) continue;
+                            const pairExtracted = extractBase64Images(pair.text, false);
+                            if (pairExtracted.hasImages) pair.text = pairExtracted.cleanedText;
+                        }
+                    }
+                }
+
                 // 返回结果，包含图片数组和配对信息
                 return {
                     answer,
                     sources,
                     imageBase64: imageBase64Array.length > 0 ? imageBase64Array : null,
                     textImagePairs: textImagePairs.length > 0 ? textImagePairs : null,
+                    // 只在最终判定"该出图却没出图"时才会被打印，避免每轮重试各打一遍
+                    rawForLog: {
+                        params: requestBody.generation_config || null,
+                        response: data
+                    },
                     isError: false
                 };
             } else {
@@ -2991,14 +3100,19 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
         if (type === 'ss') {
             if (isMaster) {
                 config_date.ss_usingAPI = index
+            } else if (index > 0) {
+                await redis.set(`sf_plugin:llm:ss_chat_user:${e.user_id}`, apiList[index - 1].remark, { EX: 60 * 24 * 60 * 60 }); // 写入redis，有效期60天
             } else {
-                redis.set(`sf_plugin:llm:ss_chat_user:${e.user_id}`, apiList[index - 1].remark, { EX: 60 * 24 * 60 * 60 }); // 写入redis，有效期60天
+                // index 0 表示回到默认接口，清掉用户自己的指定
+                await redis.del(`sf_plugin:llm:ss_chat_user:${e.user_id}`)
             }
         } else {
             if (isMaster) {
                 config_date.gg_usingAPI = index
+            } else if (index > 0) {
+                await redis.set(`sf_plugin:llm:gg_chat_user:${e.user_id}`, apiList[index - 1].remark, { EX: 60 * 24 * 60 * 60 }); // 写入redis，有效期60天
             } else {
-                redis.set(`sf_plugin:llm:gg_chat_user:${e.user_id}`, apiList[index - 1].remark, { EX: 60 * 24 * 60 * 60 }); // 写入redis，有效期60天
+                await redis.del(`sf_plugin:llm:gg_chat_user:${e.user_id}`)
             }
         }
 
@@ -3074,6 +3188,9 @@ ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示�
                     config_date.gg_ss_useContext = apiList[apiIndex].useContext ? true : false;
 
                 e.msg = `#${type} ${content}`;
+                // 到这里确定要进入对话/绘图了，才补触发日志（规则本身 log: false，
+                // 避免别的 bot 的指令被这条泛匹配规则命中时刷屏）
+                logCommandStart(e);
                 // 调用 ss 或 gg 对话函数
                 await this[chatMethod](e, config_date);
                 return true;

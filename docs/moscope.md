@@ -35,7 +35,7 @@
 
 ## 高级语法
 - 常用参数
-  - 自定义宽高: `#dqwenedit a white cat, 1920*1080`
+  - 自定义宽高: `#dqwenedit a white cat, 1280*720`（超出面积上限会等比缩小，魔搭上限约 1024*1024）
   - 开启自动提示词: `#dqwenedit a white cat, --自动提示词开`
   - 负面提示词: `#dqwenedit a white cat, ntags = nsfw, lowres, {bad}, error`
 - 高级传参
