@@ -1,6 +1,21 @@
 import axios from 'axios'
 import { getAtUserIds } from './onebotUtils.js'
 
+/**
+ * @description: 把参考图构成格式化成 "1 张图片 + 1 张头像"
+ * @param {{images: number, avatars: number}} provenance parseSourceImg 记录的构成
+ * @param {number} total 实际张数（去重后的总数）
+ * @return {string}
+ */
+export function formatReferenceLabel(provenance, total) {
+  const images = Number(provenance?.images)
+  const avatars = Number(provenance?.avatars)
+  if (!Number.isFinite(images) || !Number.isFinite(avatars)) return `图片 ${total} 张`
+  const parts = [`${images} 张图片`]
+  if (avatars > 0) parts.push(`${avatars} 张头像`)
+  return parts.join(' + ')
+}
+
 /** 获取单个 At 用户，保持旧版默认使用 e.at（最后一位）的行为 */
 function getLegacyAtUserId(e) {
   if (e?.at != null) {
@@ -169,6 +184,8 @@ export async function parseSourceImg(e, alsoGetAtAvatar = true, options = {}) {
     appendImages(sourceImages)
     appendImages(messageImages)
 
+    // 头像只来自"当前消息里的 @"：引用别人的消息不会取对方头像
+    let imagesOnly = selectedImages.length
     if (alsoGetAtAvatar && selectedImages.length < maxCollectedImages) {
       const atUserIds = getAtUserIds(e)
       const remainingCount = maxCollectedImages - selectedImages.length
@@ -180,6 +197,16 @@ export async function parseSourceImg(e, alsoGetAtAvatar = true, options = {}) {
       e.atAvatarResult.avatarUrls = avatarUrls
       e.atAvatarResult.extracted = avatarUrls.length > 0
       appendImages(avatarUrls)
+    }
+
+    // 记下构成：几张是图、几张是 @ 来的头像（参数详情与日志都用它说明"N 张"的来历）
+    e.imgProvenance = {
+      images: imagesOnly,
+      avatars: selectedImages.length - imagesOnly,
+    }
+
+    if (selectedImages.length > 0) {
+      logger.info(`[sf插件]参考图 ${selectedImages.length} 张（${formatReferenceLabel(e.imgProvenance, selectedImages.length)}）`)
     }
 
     e.img = selectedImages

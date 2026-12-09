@@ -9,6 +9,7 @@ import {
     parseSourceImg,
     url2Base64,
     getMediaFrom_awaitContext,
+    formatReferenceLabel,
 } from '../utils/getImg.js'
 import { applyPresets, mergePresetImages } from '../utils/applyPresets.js'
 import {
@@ -624,7 +625,7 @@ export class DD_Painting extends plugin {
             generationConfig: body.generationConfig,
         };
         if ((param.source_images || []).length) {
-            displayPayload.referenceImages = `${param.source_images.length} 张`;
+            displayPayload.referenceImages = `${param.source_images.length} 张（${param.referenceLabel || `图片 ${param.source_images.length} 张`}）`;
         }
 
         return {
@@ -862,6 +863,9 @@ export class DD_Painting extends plugin {
         }
 
         if (source_images.length > 0) {
+            // 参数详情里的“参考图 N 张”就是这个数组的长度，构成由 parseSourceImg 记录（日志已在那边打过）
+            param.referenceLabel = formatReferenceLabel(e.imgProvenance, source_images.length)
+
             param.souce_image_base64 = source_images[0];
             param.source_images = source_images;
 
