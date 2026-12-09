@@ -1787,8 +1787,8 @@ export class SF_Painting extends plugin {
 步数：${param.parameters.steps}
 图片大小：${param.parameters.width}x${param.parameters.height}
 生成时间：${data.timings.inference.toFixed(2)}秒
-种子：${data.seed}
-${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示词[开|关]" : ""}`
+种子：${data.seed}`
+// ${e.sfRuntime.isgeneratePrompt === undefined ? "Tags中可用：--自动提示词[开|关]" : ""}`
 
                 // 发送图片
                 if (e.ws) {

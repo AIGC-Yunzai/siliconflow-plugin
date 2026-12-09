@@ -918,13 +918,12 @@ export class DD_Painting extends plugin {
 
             msgList.push(`使用接口: ${apiConfig.remark || `接口${apiIndex}`}`);
             msgList.push(`提示词: ${presetResult.originalText || prompt}`);
-            msgList.push(`【参数详情】`);
             if (paramTextArray && paramTextArray.length > 0) {
                 msgList = msgList.concat(paramTextArray);
             }
-            if (e.sfRuntime.isgeneratePrompt === undefined) {
-                msgList.push("tags的额外触发词：\n --自动提示词[开|关]");
-            }
+            // if (e.sfRuntime.isgeneratePrompt === undefined) {
+            //     msgList.push("tags的额外触发词：\n --自动提示词[开|关]");
+            // }
 
             e.reply(await common.makeForwardMsg(e, msgList, '绘画生成成功'));
 
