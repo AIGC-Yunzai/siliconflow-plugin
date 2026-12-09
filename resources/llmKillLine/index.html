@@ -42,7 +42,7 @@
       {{each points point}}
       <div class="point {{if point.isBaseline}}baseline-point{{else if point.isPreferred}}preferred-point{{else if point.isKilled}}killed-point{{/if}}" style="left: {{point.x}}px; top: {{point.y}}px; --point-color: {{point.color}};">
         <i></i>
-        <b class="label-{{point.labelSide}}" style="left: {{point.labelX}}px; top: {{point.labelY}}px; width: {{point.labelWidth}}px;">{{point.name}}<small>{{point.detail}}</small></b>
+        <b class="label-{{point.labelSide}}" style="left: {{point.labelX}}px; top: {{point.labelY}}px; width: {{point.labelWidth}}px;">{{point.name}}{{if !point.compact}}<small>{{point.detail}}</small>{{/if}}</b>
       </div>
       {{/each}}
     </div>
@@ -51,7 +51,7 @@
 
   <footer>
     <p>{{filterText}}</p>
-    <p>展示 {{displayedCount}} 个模型 · {{brandCount}} 个厂商 · 候选 {{totalModelCount}} 个（同模型最多两档：最强档与 90% 能力线内最划算档；同厂商有更便宜更强的型号时不重复展示，斩杀区与空档另补 {{extraCount}} 个）· 数据拉取于 {{syncedAt}}</p>
+    <p>展示 {{displayedCount}} 个模型 · {{brandCount}} 个厂商 · 候选 {{totalModelCount}} 个（每条模型线最多两档，最划算档不占名额；GPT/Claude/Gemini/DeepSeek 每家最多 5 条模型线，同模型的相邻版本算一条；其中优选区 {{preferredCount}} 个）· 数据拉取于 {{syncedAt}}</p>
   </footer>
 </main>
 {{/block}}

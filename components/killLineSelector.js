@@ -1,21 +1,20 @@
 /**
  * 斩杀线图的选点逻辑（纯函数，不依赖 Yunzai 运行时，便于单独验证）。
  *
- * 规则（2026-12 定稿，步骤编号与正文 1)~7) 对应）：
- * 1. 候选池排除所有 (Non-reasoning) 档位（锚点本身例外，斩杀线基准必须画出来），
- *    并排除能力低于 MIN_INTELLIGENCE 的整组，避免坐标轴被极廉价弱模型撑开；
- * 2. 变体组最多两档：最强档 + 能力不低于最强档 90% 的前提下最便宜的档；
- * 3. 厂商内「更贵且更弱」的型号不参与补位（厂商内帕累托；familyMode 下不剔除）；
- * 4. 角点必须入图：优选区内能力最高、归一化后最靠左上（这两者取自候选池，避免抢掉同组名额）、
- *    全局能力最高（取自全量）；
- * 5. 厂商保底：能力达标的厂商里，按「该厂商最靠左上模型」取前 BRAND_GUARANTEE 家各出一个
- *    （familyMode 不套保底，否则筛 kimi 会混进别家）；
- * 6. 基础名额 MAX_BASE 个：左上/右上交替补位，单厂商不超过 VENDOR_CAP、单变体组不超过 GROUP_TIERS；
- * 7. 斩杀区在右下象限逐格取最弱（至少 1 个），其余空格各补 1 个，两者都不占基础名额。
+ * 步骤（与正文 1)~7) 及各 6.x 子步骤对应）：
+ * 1) 候选范围：排除 (Non-reasoning)，排除能力低于 MIN_INTELLIGENCE 的模型（锚点例外）；
+ * 2) 线内档位：按模型线分组，两个计数档（最强档 + 能力次高那个版本的最强档）+ 一个免费的最划算档；
+ * 3) 厂商内支配：同厂商「更贵且更弱」的型号不参与补位（四大家与家族视图除外）；
+ * 4) 角点：全局能力最高、优选区能力最高、归一化最靠左上，三者必入图；
+ * 5) 厂商保底：能力达标的厂商按「最靠左上」排序取前 BRAND_GUARANTEE 家；
+ * 6) 基础名额：左上/右上交替补位，只数非优选区的点，单厂商不超过 VENDOR_CAP；
+ * 6.3) 优选区追加：能力 ≥ 锚点且成本 ≤ 锚点的点全部入图，不占基础名额、不受线内两档与厂商上限约束；
+ * 6.5) 覆盖率补位：四大家每条允许露面的模型线至少一个点；
+ * 7) 斩杀区与空网格：右下角每格取最弱（至少 1 个），其余空格各补 1 个，都不占基础名额。
  */
 
 export const KILLLINE_SETTINGS = {
-  MAX_BASE: 28,
+  MAX_BASE: 48,
   GRID_COLS: 6,
   GRID_ROWS: 5,
   /** 展示下限：低于该能力的整组不进图，补位/斩杀补位同样不得低于它 */
@@ -24,21 +23,40 @@ export const KILLLINE_SETTINGS = {
   VENDOR_CAP: 10,
   BRAND_GUARANTEE: 8,
   /** 绝对上限：只防数据暴涨把画布撑爆，正常配额到不了这里 */
-  SAFETY_CEILING: 56,
+  SAFETY_CEILING: 84,
   /** 单个变体组最多入图的档位数 */
   GROUP_TIERS: 2,
+  /** 要求「每个模型至少出现一个点」的厂商 */
+  COVERAGE_VENDORS: ['gpt', 'anthropic', 'gemini', 'deepseek'],
+  /** 覆盖率补位的放宽下限：这几个厂商的弱模型也要露面，但不至于把 Y 轴拉到 10 分以下 */
+  COVERAGE_MIN_INTELLIGENCE: 20,
+  /** 厂商配额：这四家最多展示几条「模型线」（6.2 Astra 与 6 Astra 算同一条线） */
+  VENDOR_MODEL_CAP: 5,
 }
 
 const EFFORT_SUFFIX_RE = /\s*\((?:max|xhigh|high|medium|low|reasoning|minimal)[^)]*\)/gi
 const DEFAULT_FALLBACK_RE = /\s*,\s*default fallback/gi
 
-/** 变体组键：去掉思考等级后缀与 Default Fallback 之后的模型名 */
+/** 变体组键：去掉思考等级后缀与 Default Fallback，但保留版本号（模型线内的一个版本） */
 function variantGroupKey(model) {
   return String(model.name || '')
     .replace(DEFAULT_FALLBACK_RE, '')
     .replace(EFFORT_SUFFIX_RE, '')
     .trim()
+}
+
+/** 模型线键：去掉思考等级后缀、Default Fallback 与版本号，`GPT-6.2 Astra` 与 `GPT-6 Astra` 同属一条线 */
+function modelLineKey(model) {
+  return String(model.name || '')
+    .replace(DEFAULT_FALLBACK_RE, '')
+    .replace(EFFORT_SUFFIX_RE, '')
+    .trim()
     .toLowerCase()
+    .replace(/[._-]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter(token => !/^v?\d+$/.test(token))
+    .join(' ')
 }
 
 /** 展示名：去掉 "(…, Default Fallback)" 这个测量通道标注，只留思考强度 */
@@ -60,7 +78,7 @@ const sortBy = isBetter => (a, b) => (isBetter(a, b) ? -1 : isBetter(b, a) ? 1 :
  * @param {object} input.baseline 斩杀锚点模型
  * @param {(model: object) => string} input.brandOf 取模型所属厂商键
  * @param {boolean} [input.familyMode] 家族筛选视图：不套厂商保底、不剔除厂商内被支配型号
- * @returns {{ models: Array, stats: { extraCount: number, brandCount: number } }}
+ * @returns {{ models: Array, stats: { brandCount: number } }}
  */
 export function selectDisplayModels({ models, baseline, brandOf, familyMode = false }) {
   // 1) 候选范围
@@ -88,17 +106,34 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
   // 2) 变体组两档
   const groups = new Map()
   for (const model of usable) {
-    const key = variantGroupKey(model)
+    const key = modelLineKey(model)
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key).push(model)
   }
   const pool = new Map()
+  // 「最划算档」不占名额：它由 90% 能力线内最便宜的那个决定，单独标记，入图时跳过档位计数
+  const freeTierIds = new Set()
   for (const list of groups.values()) {
     const top = pickBest(list, strongerFirst)
     const solid = list.filter(model => model.intelligence >= top.intelligence * KILLLINE_SETTINGS.CORE_RATIO)
     const value = solid.reduce((a, b) => (cheapestFirst(a, b) ? a : b))
+
+    // 上一代最强档：按版本分组，取能力第二高的那个版本的最强档
+    const byVersion = new Map()
+    for (const model of list) {
+      const key = variantGroupKey(model)
+      const current = byVersion.get(key)
+      if (!current || strongerFirst(model, current)) byVersion.set(key, model)
+    }
+    const versions = [...byVersion.values()].sort(sortBy(strongerFirst))
+    const previousTop = versions[1] || null
+
     pool.set(top.id, top)
-    pool.set(value.id, value)
+    if (previousTop && previousTop.id !== top.id) pool.set(previousTop.id, previousTop)
+    if (!pool.has(value.id)) {
+      pool.set(value.id, value)
+      freeTierIds.add(value.id)
+    }
   }
   const poolList = [...pool.values()]
 
@@ -106,13 +141,18 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
   const dominated = new Set()
   if (!familyMode) {
     const brands = new Map()
-    for (const model of usable) {
+    // 支配关系在全量数据上算：池外模型也要参与，否则它会被误判为「未被支配」
+    for (const model of models) {
+      if (isNonReasoning(model)) continue
       const key = brandOf(model)
       if (!brands.has(key)) brands.set(key, [])
       brands.get(key).push(model)
     }
     for (const [key, list] of brands.entries()) {
       for (const model of list) {
+        // 四大家已经由「线配额 + 每线两版本」约束，不再按厂商内支配裁剪，
+        // 否则同一模型的相邻版本会被同族更便宜的点顶掉（6 Astra 被 Sol Max 顶掉）
+        if (KILLLINE_SETTINGS.COVERAGE_VENDORS.includes(key)) continue
         const beaten = list.some(other => other.id !== model.id
           && other.costPerTask <= model.costPerTask
           && other.intelligence >= model.intelligence
@@ -132,32 +172,61 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
   const cornerValueLeader = pickBest(poolList, higherValueFirst)
   const cornerTopRight = pickBest(usable, strongerFirst)
 
+  // 优选区（能力 ≥ 锚点、成本 ≤ 锚点）的点不占基础名额：它们是「比锚点又便宜又强」的真选择，
+  // 只占额外配额；名额由其余点填充。
+  const isPreferredZone = model => model.id !== baselineOut.id
+    && model.intelligence >= anchorInt && model.costPerTask <= baselineOut.costPerTask
+  let baseCount = 0
   const picked = new Map()
   const vendorCount = new Map()
   const groupCount = new Map()
-  const add = (model, { bypassVendorCap = false, bypassGroupCap = false } = {}) => {
+  // 四大家的「模型线」配额：先按能力挑出每家允许露面的前 N 条线，再按名单放行
+  const allowedLines = new Map()
+  for (const vendor of KILLLINE_SETTINGS.COVERAGE_VENDORS) {
+    const bestByLine = new Map()
+    // 用全量数据算配额（不能只用达标池），否则「低分但存在」的线会被误判为不存在
+    for (const model of models) {
+      if (isNonReasoning(model) || brandOf(model) !== vendor) continue
+      const key = modelLineKey(model)
+      const current = bestByLine.get(key)
+      if (!current || strongerFirst(model, current)) bestByLine.set(key, model)
+    }
+    const top = [...bestByLine.entries()]
+      .sort((a, b) => (strongerFirst(a[1], b[1]) ? -1 : 1))
+      .slice(0, KILLLINE_SETTINGS.VENDOR_MODEL_CAP)
+      .map(([key]) => key)
+    allowedLines.set(vendor, new Set(top))
+  }
+  const nameCapBlocked = (vendor, model) =>
+    allowedLines.has(vendor) && !allowedLines.get(vendor).has(modelLineKey(model))
+  const add = (model, { bypassVendorCap = false, bypassGroupCap = false, bypassNameCap = false } = {}) => {
     if (!model || picked.has(model.id) || picked.size >= KILLLINE_SETTINGS.SAFETY_CEILING) return false
+    const freeTier = freeTierIds.has(model.id)
     const vendor = brandOf(model)
     if (!bypassVendorCap && (vendorCount.get(vendor) || 0) >= KILLLINE_SETTINGS.VENDOR_CAP) return false
-    const groupKey = variantGroupKey(model)
-    if (!bypassGroupCap && (groupCount.get(groupKey) || 0) >= KILLLINE_SETTINGS.GROUP_TIERS) return false
+    const groupKey = modelLineKey(model)
+    if (!freeTier && !bypassGroupCap && (groupCount.get(groupKey) || 0) >= KILLLINE_SETTINGS.GROUP_TIERS) return false
+    if (!bypassNameCap && nameCapBlocked(vendor, model)) return false
     picked.set(model.id, model)
+    if (!isPreferredZone(model)) baseCount += 1
     vendorCount.set(vendor, (vendorCount.get(vendor) || 0) + 1)
-    // bypassGroupCap 由锚点与角点使用：这里不计档位；角点由 addPinned 回填，锚点永不回填
-    if (!bypassGroupCap) groupCount.set(groupKey, (groupCount.get(groupKey) || 0) + 1)
+    // bypassGroupCap 由锚点与角点使用：这里不计档位；角点由 addPinned 回填，锚点永不回填。
+    // 最划算档同样不占档位预算，否则「最强 + 上一代最强」会把常用的 Medium 档挤掉。
+    if (!freeTier && !bypassGroupCap) groupCount.set(groupKey, (groupCount.get(groupKey) || 0) + 1)
     return true
   }
   // 锚点不占档位预算（否则设成中间档时，该组最强的档会被两档规则挤掉）；
   // 角点来自候选池，本身就在预算内
   const addPinned = model => {
     if (!model || picked.has(model.id)) return false
-    const groupKey = variantGroupKey(model)
-    const added = add(model, { bypassVendorCap: true, bypassGroupCap: true })
+    const groupKey = modelLineKey(model)
+    const added = add(model, { bypassVendorCap: true, bypassGroupCap: true, bypassNameCap: true })
     if (added) groupCount.set(groupKey, (groupCount.get(groupKey) || 0) + 1)
     return added
   }
 
-  add(baselineOut, { bypassVendorCap: true, bypassGroupCap: true })
+
+  add(baselineOut, { bypassVendorCap: true, bypassGroupCap: true, bypassNameCap: true })
   addPinned(cornerPreferredBest)
   addPinned(cornerValueLeader)
   addPinned(cornerTopRight)
@@ -200,7 +269,7 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
     }
     return false
   }
-  while (picked.size < KILLLINE_SETTINGS.MAX_BASE) {
+  while (baseCount < KILLLINE_SETTINGS.MAX_BASE) {
     const preferLeft = leftCount <= rightCount
     if (take(preferLeft ? 'left' : 'right')) {
       if (preferLeft) leftCount += 1
@@ -214,8 +283,39 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
   for (const model of candidates
     .filter(model => model.intelligence < anchorInt)
     .sort(sortBy(higherValueFirst))) {
-    if (picked.size >= KILLLINE_SETTINGS.MAX_BASE) break
+    if (baseCount >= KILLLINE_SETTINGS.MAX_BASE) break
     add(model)
+  }
+
+  // 6.3) 优选区追加：基础名额排完之后，把「能力 ≥ 锚点 且 成本 ≤ 锚点」的点全部补上。
+  //      这些点本来就比锚点又便宜又强，是被名额挤掉的，追加时不再受线内两档 / 厂商上限约束，
+  //      也不占基础名额。
+  for (const model of plotted) {
+    if (isNonReasoning(model)) continue
+    if (model.intelligence < anchorInt || model.costPerTask > baselineOut.costPerTask) continue
+    add(model, { bypassVendorCap: true, bypassGroupCap: true, bypassNameCap: true })
+  }
+
+  // 6.5) 四大厂商全覆盖：每个模型（变体组）至少一个点，取该组能力最高的可选档。
+  //      不占基础名额，也不受单厂商上限约束（GPT 的模型本来就多）。
+  if (KILLLINE_SETTINGS.COVERAGE_VENDORS.length) {
+    const coveredGroups = new Set([...picked.values()].map(model => modelLineKey(model)))
+    const bestByGroup = new Map()
+    const coveragePool = models.filter(model => !isNonReasoning(model)
+      && model.intelligence >= KILLLINE_SETTINGS.COVERAGE_MIN_INTELLIGENCE)
+    for (const model of coveragePool) {
+      if (!KILLLINE_SETTINGS.COVERAGE_VENDORS.includes(brandOf(model))) continue
+      const key = modelLineKey(model)
+      if (coveredGroups.has(key)) continue
+      const current = bestByGroup.get(key)
+      // 优先未支配的档位；同组内取能力最高（同分取便宜）
+      if (!current) bestByGroup.set(key, model)
+      else if (eligible(model) !== eligible(current)) { if (eligible(model)) bestByGroup.set(key, model) }
+      else if (strongerFirst(model, current)) bestByGroup.set(key, model)
+    }
+    for (const model of [...bestByGroup.values()].sort(sortBy(strongerFirst))) {
+      add(model, { bypassVendorCap: true })
+    }
   }
 
   // 7) 网格：斩杀区逐格取最弱，其余空格各补 1 个，都不占基础名额
@@ -229,7 +329,6 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
     return `${col}-${row}`
   }
   const occupied = new Set([...picked.values()].map(cellOf))
-  let extraCount = 0
 
   // 斩杀区的候选只按「右下象限 + 厂商内去重 + 展示下限」挑，不要求属于两组两档；
   // 但入图时仍受 GROUP_TIERS 约束（同一个模型最多两档）
@@ -244,7 +343,6 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
     if (add(model)) {
       killedCells.add(cell)
       occupied.add(cell)
-      extraCount += 1
     }
   }
   if (!killedCells.size && killedCandidates.length) {
@@ -252,7 +350,6 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
     const fallback = killedCandidates.find(model => !occupied.has(cellOf(model))) || killedCandidates[0]
     if (add(fallback)) {
       occupied.add(cellOf(fallback))
-      extraCount += 1
     }
   }
 
@@ -264,7 +361,6 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
       const chosen = pickBest(inCell, strongerFirst)
       if (chosen && add(chosen)) {
         occupied.add(cell)
-        extraCount += 1
       }
     }
   }
@@ -273,7 +369,6 @@ export function selectDisplayModels({ models, baseline, brandOf, familyMode = fa
   return {
     models: pickedModels,
     stats: {
-      extraCount,
       brandCount: vendorCount.size,
     },
   }

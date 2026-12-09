@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import Config from '../components/Config.js'
 import Render from '../components/Render.js'
-import { selectDisplayModels, stripDefaultFallback, KILLLINE_SETTINGS } from '../components/killLineSelector.js'
+import { selectDisplayModels, stripDefaultFallback } from '../components/killLineSelector.js'
+import { layoutLabels } from '../components/killLineLayout.js'
 
 /** Artificial Analysis 接口基础地址，用于拉取模型能力与任务成本数据 */
 const API_BASE_URL = 'https://artificialanalysis.ai/api/v2'
@@ -12,8 +13,8 @@ const API_BASE_URL = 'https://artificialanalysis.ai/api/v2'
 const CACHE_TTL = 4 * 60 * 60 * 1000
 /** 目录分页拉取的最大页数，防止接口分页过多导致请求耗时过长 */
 const MAX_PAGES = 20
-/** 家族筛选的回退阈值：版本斩杀线筛完的模型凑不满一屏（= 基础名额）时，放宽为展示该家族全部模型 */
-const FAMILY_LOOSE_MIN_MODELS = KILLLINE_SETTINGS.MAX_BASE
+/** 家族筛选的回退阈值：版本斩杀线筛完的模型少于这个数时，放宽为展示该家族全部模型 */
+const FAMILY_LOOSE_MIN_MODELS = 30
 /** 默认斩杀锚点模型：锅巴配置的锚点模糊匹配不到时的兜底基准 */
 const DEFAULT_BASELINE = 'DeepSeek V4 Flash 0731 (Reasoning, Max Effort)'
 // Keep the snapshot outside the plugin directory: plugin updates/restarts may recreate config files.
@@ -513,46 +514,14 @@ function createChart(originalModels, baseline, source, totalModelCount, stats) {
       isBaseline,
       isPreferred,
       isKilled,
-      detail: `能力 ${model.intelligence.toFixed(1)} · 任务成本 ${formatMoney(model.costPerTask)}`,
+      detail: `能力 ${model.intelligence.toFixed(1)} · ${formatMoney(model.costPerTask)}`,
     }
   })
 
-  // The live catalog can contain over forty variants.  Place labels greedily
-  // around their point so every model name remains legible in the rendered image.
-  const occupiedLabels = []
-  const intersects = (first, second) =>
-    first.left < second.right && first.right > second.left && first.top < second.bottom && first.bottom > second.top
-  const points = pendingPoints
+  // 标签排版交给 components/killLineLayout.js：先贪心、再重排，避免密集区互相压住
+  const sorted = pendingPoints
     .sort((a, b) => Number(b.isBaseline) - Number(a.isBaseline) || Number(b.isPreferred) - Number(a.isPreferred) || a.y - b.y)
-    .map(point => {
-      const baseWidth = Math.min(420, Math.max(230, point.name.length * 12.5))
-      const preferredSide = point.x > plotWidth * 0.67 ? 'left' : 'right'
-      const sides = [preferredSide, preferredSide === 'left' ? 'right' : 'left']
-      const offsets = point.y < 78
-        ? [42, 112, 182, 252, -24, -94, -164, -234, 322]
-        : [-24, 42, -94, 112, -164, 182, -234, 252, -304, 322]
-      const candidates = offsets.flatMap(top => sides.map(side => {
-        // 标签宽度按该侧剩余空间收窄，避免贴边被裁
-        const room = side === 'left' ? point.x - 26 : plotWidth - point.x - 26
-        const labelWidth = Math.max(150, Math.min(baseWidth, room))
-        const labelHeight = Math.ceil((point.name.length * 12.5) / labelWidth) * 26 + 20
-        const left = side === 'left' ? point.x - 20 - labelWidth : point.x + 20
-        return { side, offsetY: top, top: point.y + top, left, right: left + labelWidth, bottom: point.y + top + labelHeight, labelWidth }
-      }))
-      const inBounds = candidate => candidate.left >= -5 && candidate.right <= plotWidth + 5 && candidate.top >= -3 && candidate.bottom <= plotHeight + 3
-      const score = candidate => occupiedLabels.reduce((total, label) => total + (intersects(candidate, label) ? 1 : 0), 0)
-      const placement = candidates.find(candidate => inBounds(candidate) && score(candidate) === 0)
-        || candidates.filter(inBounds).sort((a, b) => score(a) - score(b))[0]
-        || candidates[0]
-      occupiedLabels.push(placement)
-      return {
-        ...point,
-        labelWidth: Math.round(placement.labelWidth),
-        labelX: placement.side === 'left' ? -20 : 20,
-        labelY: placement.offsetY,
-        labelSide: placement.side,
-      }
-    })
+  const points = layoutLabels(sorted, { plotWidth, plotHeight })
 
   return {
     plotWidth,
