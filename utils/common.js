@@ -173,6 +173,58 @@ export function summarizeReplyText(text, max = 300) {
   return flat.length > max ? `${flat.slice(0, max)}…（共 ${flat.length} 字）` : flat
 }
 
+/** 既没出图也没出字时的兜底文案 */
+const EMPTY_DRAW_TEXT = '接口没有返回图片，也没有返回任何文字，可能是接口异常或被模型拒绝，请稍后重试或换一个接口'
+
+/**
+ * @description: 截断过长文本，用于给用户看的提示语
+ * @param {string} text 原文
+ * @param {number} max 最多保留几个字
+ * @return {string} 超长时以 … 结尾
+ */
+export function truncateText(text, max = 200) {
+  const str = typeof text === 'string' ? text : ''
+  return str.length > max ? `${str.slice(0, max)}…` : str
+}
+
+/**
+ * @description: 这次请求算不算在要图（仅绘画模式，或要求必须返回图片）
+ * @param {object} opt 请求可选项
+ * @return {boolean}
+ */
+export function isImageRequested(opt = {}) {
+  return Boolean(opt.paintModel) || (Number(opt.mustReturnImgRetriesTimes) || 0) > 0
+}
+
+/**
+ * @description: 该出图却没出图时，决定回复里该给用户看什么
+ * 纯函数：不碰 logger / segment / 配置，可在 npm test 里直接断言
+ * @param {object} options
+ * @param {string} options.text 模型返回的文本（#s 的 content 与 #g 的 answer 都走这里）
+ * @param {boolean} options.hasImages 这次是否已经拿到图片
+ * @param {boolean} options.paintModel 是否仅绘画模式
+ * @param {boolean} options.mustReturnImages 是否要求必须返回图片（只影响"要不要提示"，不触发改写）
+ * @return {string|null} 应当展示的文本；null 表示保持原样
+ */
+export function describeMissingDraw({ text = '', hasImages = false, paintModel = false, mustReturnImages = false } = {}) {
+  if (hasImages) return null
+  if (!paintModel && !mustReturnImages) return null
+
+  // 思考过程由调用方剥掉，这里先剔一遍，免得改写后的提示只剩一个冒号
+  const plain = String(text || '').replace(/<think[\s\S]*?<\/think>/gi, '').trim()
+
+  // 只开了「必须返回图片」的对话：保留原文让用户看清模型说了什么；
+  // 真的一个字都没有时才补兜底文案
+  if (!paintModel) return plain ? null : EMPTY_DRAW_TEXT
+
+  // 仅绘画模式：文字里还有图（data URI / markdown 图片）或链接时保留原文，
+  // 图可能只是没被提取出来，原文比一句"失败"更有用
+  if (!plain) return EMPTY_DRAW_TEXT
+  if (extractBase64Images(plain, true).hasImages || /https?:\/\//i.test(plain)) return null
+
+  return `绘画生成失败: 模型只返回了文字（没有生成图片）：${truncateText(plain, 200)}`
+}
+
 /**
  * @description: 获取适配器Uin
  * @param {*} e

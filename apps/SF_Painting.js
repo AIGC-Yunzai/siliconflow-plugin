@@ -39,6 +39,8 @@ import {
     extractBase64Images,
     removeTrailingSlash,
     summarizeImgUrl,
+    describeMissingDraw,
+    isImageRequested,
 } from '../utils/common.js'
 import ChatCooldown from '../utils/chatCooldown.js'
 import WebUIServer from '../components/WebUIServer.js'
@@ -1543,8 +1545,8 @@ export class SF_Painting extends plugin {
                     if (mustReturnImgRetriesTimes > 0) {
                         logger.warn(`[sf插件][generatePrompt] 重试 ${mustReturnImgRetriesTimes} 次后仍未返回图片；最后一次返回文本：${summarizeReplyText(lastResult?.content)}`);
                     }
-                    this.logEmptyDrawing('ss', lastResult, opt);
-                    return this.fallbackEmptyResult(lastResult, 'content', 'imageBase64Array', opt.paintModel || opt.mustReturnImgRetriesTimes > 0);
+                    this.logEmptyDrawing('ss', lastResult, opt, 'imageBase64Array');
+                    return this.applyEmptyDrawReply(lastResult, 'content', 'imageBase64Array', opt);
                 }
             } else {
                 // 不需要检查图片，直接执行
@@ -1564,8 +1566,8 @@ export class SF_Painting extends plugin {
                             lastResult.content = extracted.cleanedText;
                         }
                     }
-                    this.logEmptyDrawing('ss', lastResult, opt);
-                    return this.fallbackEmptyResult(lastResult, 'content', 'imageBase64Array', opt.paintModel || opt.mustReturnImgRetriesTimes > 0);
+                    this.logEmptyDrawing('ss', lastResult, opt, 'imageBase64Array');
+                    return this.applyEmptyDrawReply(lastResult, 'content', 'imageBase64Array', opt);
                 }
 
                 logger.warn(`[sf插件][generatePrompt] 检测到错误返回: ${lastResult.content}`);
@@ -2424,11 +2426,11 @@ export class SF_Painting extends plugin {
      * @param {object} result 响应结果
      * @param {object} opt 本次请求的可选项
      */
-    logEmptyDrawing(tag, result, opt = {}) {
+    logEmptyDrawing(tag, result, opt, imageField) {
         if (!result || result.isError) return
         // 只认"确实在要图"的场景：仅绘画模式，或明确要求必须返回图片
-        if (!(opt.paintModel || opt.mustReturnImgRetriesTimes > 0)) return
-        const images = result.imageBase64 || result.imageBase64Array
+        if (!isImageRequested(opt)) return
+        const images = result[imageField]
         if (Array.isArray(images) && images.length > 0) return
         if (!result.rawForLog) return
 
@@ -2437,22 +2439,30 @@ export class SF_Painting extends plugin {
     }
 
     /**
-     * @description: 模型既没返回图片、也没返回任何文字时，补一句可读提示
-     * 否则调用方会 reply 空字符串，用户那边什么都看不到
+     * @description: 该出图却没出图时，把回复文本换成用户看得懂的一句话
+     * 判定在 utils/common.js 的 describeMissingDraw（纯函数，可在 npm test 里断言），
+     * 这里只负责写回结果并记一条日志，保证一次请求只判定一次
      * @param {object} result 响应结果对象
      * @param {string} textField 文本字段名（#g 是 answer，#s 是 content）
      * @param {string} imageField 图片数组字段名
-     * @param {boolean} enabled 只在绘画场景启用，普通对话返回空白时不该冒充成"没出图"
+     * @param {object} opt 本次请求的可选项（paintModel / mustReturnImgRetriesTimes）
      * @return {object} 同一个 result
      */
-    fallbackEmptyResult(result, textField = 'answer', imageField = 'imageBase64', enabled = true) {
+    applyEmptyDrawReply(result, textField, imageField, opt = {}) {
         if (!result || result.isError) return result
-        if (!enabled) return result
-        if (Array.isArray(result[imageField]) && result[imageField].length > 0) return result
-        if (String(result[textField] || '').trim()) return result
 
-        logger.warn('[sf插件]接口既未返回图片也未返回文字，已提示用户')
-        result[textField] = '接口没有返回图片，也没有返回任何文字，可能是接口异常或被模型拒绝，请稍后重试或换一个接口'
+        const hasImages = Array.isArray(result[imageField]) && result[imageField].length > 0
+        // 两个标记要分别交给纯函数（只有 paintModel 才会改写），不要在这里先合成一个"在要图"布尔
+        const hint = describeMissingDraw({
+            text: result[textField],
+            hasImages,
+            paintModel: Boolean(opt.paintModel),
+            mustReturnImages: (Number(opt.mustReturnImgRetriesTimes) || 0) > 0,
+        })
+        if (hint === null) return result
+
+        logger.warn(`[sf插件]该出图却没出图，回复已替换为提示；模型原话：${summarizeReplyText(result[textField])}`)
+        result[textField] = hint
         return result
     }
 
@@ -2518,8 +2528,8 @@ export class SF_Painting extends plugin {
                     if (mustReturnImgRetriesTimes > 0) {
                         logger.warn(`[sf插件][generateGeminiPrompt] 重试 ${mustReturnImgRetriesTimes} 次后仍未返回图片；最后一次返回文本：${summarizeReplyText(lastResult?.answer)}`);
                     }
-                    this.logEmptyDrawing('gg', lastResult, opt);
-                    return this.fallbackEmptyResult(lastResult, 'answer', 'imageBase64', opt.paintModel || opt.mustReturnImgRetriesTimes > 0);
+                    this.logEmptyDrawing('gg', lastResult, opt, 'imageBase64');
+                    return this.applyEmptyDrawReply(lastResult, 'answer', 'imageBase64', opt);
                 }
             } else {
                 // 不需要检查图片，直接执行
@@ -2527,8 +2537,8 @@ export class SF_Painting extends plugin {
 
                 // 如果没有错误，直接返回
                 if (!lastResult.isError) {
-                    this.logEmptyDrawing('gg', lastResult, opt);
-                    return this.fallbackEmptyResult(lastResult, 'answer', 'imageBase64', opt.paintModel || opt.mustReturnImgRetriesTimes > 0);
+                    this.logEmptyDrawing('gg', lastResult, opt, 'imageBase64');
+                    return this.applyEmptyDrawReply(lastResult, 'answer', 'imageBase64', opt);
                 }
 
                 logger.warn(`[sf插件][generateGeminiPrompt] 检测到错误返回: ${lastResult.answer}`);
